@@ -93,11 +93,16 @@ def write_table(df: pd.DataFrame, path: str | Path) -> None:
     df.to_csv(path, index=False)
 
 
+def critical_value_path(data_dir, name):
+    local = Path(data_dir) / name
+    return local if local.is_file() else Path(__file__).resolve().parent / "critical_values" / name
+
+
 def load_critical_tables(data_dir: str | Path) -> Tuple[Optional[pd.DataFrame], Optional[np.ndarray]]:
     """Load data/tabla_onatski.csv and data/tabla_tracy_widom.csv."""
     data_dir = Path(data_dir)
-    onatski_path = data_dir / "tabla_onatski.csv"
-    tw_path = data_dir / "tabla_tracy_widom.csv"
+    onatski_path = critical_value_path(data_dir, "tabla_onatski.csv")
+    tw_path = critical_value_path(data_dir, "tabla_tracy_widom.csv")
 
     onatski_table = None
     tw_table = None
@@ -187,6 +192,40 @@ def make_brown_returns(
     return pd.DataFrame(R.T, index=index[: cfg.n], columns=list(columns)[: cfg.p])
 
 
+SPIKE_CASES = ("extended", "localized", "noise")
+PR_GRID = (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
+MODEL_CHOICES = ("all", "brown", "empirical", "spike")
+
+
+def selected_modes(model, case="all"):
+    spike = SPIKE_CASES if case == "all" else (case,)
+    if model == "all":
+        return ("brown", "empirical", *spike)
+    return spike if model == "spike" else (model,)
+
+
+def spike_support(case, p):
+    return {"extended": p, "localized": max(2, round(0.1 * p)), "noise": 0}[case]
+
+
+def spike_excess(cfg):
+    # Match the Brown weak-spike excess measured in units of residual variance.
+    return cfg.p * cfg.var_f * cfg.var_b / cfg.var_e
+
+
+def make_spike_returns(cfg, case):
+    support = spike_support(case, cfg.p)
+    rng = np.random.default_rng(cfg.seed)
+    noise = rng.standard_normal((cfg.p, cfg.n))
+    factor = rng.standard_normal(cfg.n)
+    if support:
+        rho = spike_excess(cfg) / (support - 1)
+        if not 0 < rho < 1:
+            raise ValueError("The requested spike exceeds the admissible block correlation.")
+        noise[:support] = np.sqrt(1 - rho) * noise[:support] + np.sqrt(rho) * factor
+    return pd.DataFrame(noise.T, index=pd.bdate_range("2005-01-03", periods=cfg.n))
+
+
 def load_empirical_returns(
     price_file: str | Path,
     start_date: str,
@@ -214,7 +253,7 @@ def mp_positive_median(gamma: float, grid_size: int = 20000) -> float:
     a, b = mp_edges(gamma, sigma2=1.0)
     x = np.linspace(max(a, 1e-12), b, grid_size)
     pdf = np.sqrt(np.maximum((b - x) * (x - a), 0.0)) / (2.0 * np.pi * gamma * x)
-    mass = np.trapz(pdf, x)
+    mass = np.trapezoid(pdf, x) if hasattr(np, "trapezoid") else np.trapz(pdf, x)
     cdf = np.cumsum((pdf[:-1] + pdf[1:]) * 0.5 * np.diff(x))
     cdf = np.concatenate([[0.0], cdf]) / max(mass, 1e-12)
     return float(x[min(np.searchsorted(cdf, 0.5), len(x) - 1)])
@@ -497,6 +536,7 @@ def run_detection_pipeline(
     cfg: WindowConfig,
     onatski_table: Optional[pd.DataFrame],
     tw_table: Optional[np.ndarray],
+    spike_case=None,
 ) -> Dict[str, pd.DataFrame]:
     windows = make_windows(returns, cfg)
     rows = []
@@ -516,13 +556,9 @@ def run_detection_pipeline(
 
         R_stats = [onatski_statistic(W, k0=j, k1=max(7, cfg.onatski_kmax - 1)) for j in range(cfg.onatski_kmax)]
 
-        r_global, hist = sequential_factor_count_global(
-            W.values.T if isinstance(W, pd.DataFrame) else np.asarray(W, dtype=float).T,
-            k_max=cfg.k_max,
-            stop_tol=cfg.stop_tol,
-            pr_fraction_min=cfg.pr_fraction_min,
-            standardize=False,
-        )
+        igf, hist = _dimension_igf_counts(np.asarray(W).T, cfg, spike_case is not None,
+                                          standardize=False, spike_case=spike_case)
+        igf["global_auto"] = int(igf["global_auto"])
         hist.insert(0, "window", win_id)
         hist.insert(1, "date_end", W.index[-1])
         histories.append(hist)
@@ -546,13 +582,15 @@ def run_detection_pipeline(
             "onatski_1pct": test_onatski(onatski_table, R_stats, level=1),
             "onatski_5pct": test_onatski(onatski_table, R_stats, level=5),
             "onatski_10pct": test_onatski(onatski_table, R_stats, level=10),
-            "global_auto": r_global,
+            **igf,
         })
         onatski_raw_rows.append({"window": win_id, "date_end": rows[-1]["date_end"], **{f"R_k0_{j}": R_stats[j] for j in range(len(R_stats))}})
 
     counts = pd.DataFrame(rows)
     history_all = pd.concat(histories, ignore_index=True) if histories else pd.DataFrame()
     method_cols = ["clipping_upper", "tw_1pct", "tw_5pct", "tw_10pct", "onatski_1pct", "onatski_5pct", "onatski_10pct", "global_auto"]
+    if spike_case:
+        method_cols.extend(["mp_fixed_no_pr", "mp_fixed_pr", "mp_iterative_no_pr"])
     summary = counts[method_cols].agg(["mean", "median", "std", "min", "max"]).T.reset_index(names="method")
     summary["n_windows"] = len(counts)
 
@@ -571,29 +609,34 @@ def run_pr_sensitivity(
     tw_table: Optional[np.ndarray],
     pr_grid: Sequence[float],
     true_r: Optional[int] = None,
+    spike_case=None,
+    base=None,
 ) -> Dict[str, pd.DataFrame]:
     summaries = []
     counts_by_window = []
     histories = []
 
+    if base is None:
+        base = run_detection_pipeline(returns, base_cfg, onatski_table, tw_table, spike_case)
+    methods = list(base["summary"]["method"])
     for tau in pr_grid:
-        print(f"  pr_fraction_min = {tau:.2f}")
-        cfg = WindowConfig(**{**asdict(base_cfg), "pr_fraction_min": float(tau)})
-        res = run_detection_pipeline(returns, cfg, onatski_table, tw_table)
-
-        summary = res["summary"].copy()
+        hist = base["global_history"].copy()
+        hist["global_detect"] = hist.pr_over_p >= tau
+        hist["detect"] = hist.spectral_detect & hist.global_detect
+        counts = base["counts"].copy()
+        counts["global_auto"] = counts.window.map(hist.groupby("window").detect.sum()).astype(int)
+        if spike_case:
+            counts["mp_fixed_pr"] = counts[f"fixed_pr_tau_{tau:.2f}"]
+        summary = counts[methods].agg(["mean", "median", "std", "min", "max"]).T.reset_index(names="method")
+        summary["n_windows"] = len(counts)
         summary.insert(0, "pr_fraction_min", float(tau))
         if true_r is not None:
             summary["true_r"] = int(true_r)
             summary["bias_vs_true_r"] = summary["mean"] - true_r
             summary["abs_bias_vs_true_r"] = np.abs(summary["bias_vs_true_r"])
         summaries.append(summary)
-
-        counts = res["counts"].copy()
         counts.insert(0, "pr_fraction_min", float(tau))
         counts_by_window.append(counts)
-
-        hist = res["global_history"].copy()
         hist.insert(0, "pr_fraction_min", float(tau))
         histories.append(hist)
 
@@ -656,6 +699,9 @@ def plot_counts(
         ("tw_1pct", "Tracy-Widom 1%", "^"),
         ("clipping_upper", "MP upper edge", "s"),
         ("global_auto", "IGF", "D"),
+        ("mp_iterative_no_pr", "Iter. MP without PR", "+"),
+        ("mp_fixed_pr", "Fixed MP with PR", "x"),
+        ("mp_fixed_no_pr", "Fixed MP without PR", "."),
     ]:
         if col in counts and not counts[col].isna().all():
             ax.plot(x, counts[col], marker=marker, linestyle="None", markersize=4, label=lab)
@@ -760,6 +806,7 @@ def plot_participation_ratio_dimension_scaling(
     title: Optional[str] = None,
     pc: Optional[float] = None,
     n_components: int = 10,
+    ymin: float = 0.2,
 ) -> None:
     """Plot fixed-q PR/p scaling for the first eigenvectors.
 
@@ -813,7 +860,7 @@ def plot_participation_ratio_dimension_scaling(
     ax.set_xlabel(r"$p$")
     ax.set_ylabel(r"$PR$ / $p$")
     ax.set_xlim(p_min, p_max)
-    ax.set_ylim(0.2, 1.0)
+    ax.set_ylim(ymin, 1.0)
     ax.legend(loc="best", frameon=True, fontsize=8, ncols=1)
     ax.set_yscale("log")
     savefig_dual(fig, out_path_no_ext)
@@ -1031,7 +1078,7 @@ IGF_METHODS = {
 BROWN_COUNT_METHODS = ("mp_edge", "tw_1pct", "onatski_1pct", *IGF_METHODS)
 
 
-def _dimension_igf_counts(X, cfg: WindowConfig, include_ablations: bool, standardize: bool):
+def _dimension_igf_counts(X, cfg: WindowConfig, include_ablations: bool, standardize: bool, spike_case=None):
     p, n = X.shape
     vals, vecs = eigendecomp_desc(corr_from_data(X, standardize=standardize))
     count, history = _sequential_from_spectrum(
@@ -1039,16 +1086,23 @@ def _dimension_igf_counts(X, cfg: WindowConfig, include_ablations: bool, standar
     )
     counts = {"global_auto": float(count)}
     if include_ablations:
-        spectral_count = int(history["spectral_detect"].sum()) if len(history) else 0
-        # The fixed-edge path may visit modes beyond the iterative stopping rank.
-        fixed_count = 0
+        spectral_count = int(history.spectral_detect.sum()) if len(history) else 0
+        fixed_pr = np.empty(0)
         if len(history):
-            edge = history["lambda_plus"].iat[0] * (1.0 + cfg.stop_tol)
-            for k in range(min(cfg.k_max, p)):
-                if vals[k] <= edge:
-                    break
-                fixed_count += int(participation_ratio(vecs[:, k]) / p >= cfg.pr_fraction_min)
-        counts.update(mp_iterative_no_pr=float(spectral_count), mp_fixed_pr=float(fixed_count))
+            edge = history.lambda_plus.iat[0] * (1 + cfg.stop_tol)
+            fixed_k = int(np.sum(vals[:cfg.k_max] > edge))
+            fixed_pr = np.array([participation_ratio(vecs[:, k]) / p for k in range(fixed_k)])
+        counts.update(mp_iterative_no_pr=float(spectral_count),
+                      mp_fixed_pr=float(np.sum(fixed_pr >= cfg.pr_fraction_min)))
+    if spike_case is not None:
+        counts["mp_fixed_no_pr"] = len(fixed_pr)
+        for tau in PR_GRID:
+            counts[f"fixed_pr_tau_{tau:.2f}"] = int(np.sum(fixed_pr >= tau))
+        lead = history.iloc[0]
+        counts.update(lead_mp=int(lead.spectral_detect), lead_pr=float(lead.pr_over_p))
+        support = spike_support(spike_case, p)
+        counts["support"] = support
+        counts["lead_overlap2"] = float(vecs[:support, 0].sum() ** 2 / support) if support else np.nan
     return counts, history
 
 
@@ -1058,6 +1112,7 @@ def _dimension_one_detection(
     onatski_table: Optional[pd.DataFrame],
     tw_table: Optional[np.ndarray],
     include_ablations: bool = False,
+    spike_case=None,
 ) -> Dict[str, float]:
     W, S = prepare_window_matrix(Wraw, standardize=cfg.standardize)
     n_obs, p = W.shape
@@ -1068,7 +1123,7 @@ def _dimension_one_detection(
     sigma2_for_tests = 1.0 if cfg.standardize else sigma2_bulk
 
     R_stats = [onatski_statistic(W, k0=j, k1=max(7, cfg.onatski_kmax - 1)) for j in range(cfg.onatski_kmax)]
-    counts, _ = _dimension_igf_counts(np.asarray(W).T, cfg, include_ablations, standardize=False)
+    counts, _ = _dimension_igf_counts(np.asarray(W).T, cfg, include_ablations, standardize=False, spike_case=spike_case)
     return {
         **counts,
         "p": int(p),
@@ -1100,8 +1155,8 @@ def _summarize_dimension_replications(rows: List[Dict[str, float]], methods: Seq
                 "method": method,
                 "mean": stats["mean"],
                 "std": stats["std"],
-                "ci95_lo": stats["ci95_lo"],
-                "ci95_hi": stats["ci95_hi"],
+                "ci95_lo": stats["ci95_lo"] if len(g) > 1 else np.nan,
+                "ci95_hi": stats["ci95_hi"] if len(g) > 1 else np.nan,
                 "mc_reps": stats["n"],
                 "min": float(np.min(vals)) if vals.size else np.nan,
                 "max": float(np.max(vals)) if vals.size else np.nan,
@@ -1150,6 +1205,7 @@ def run_brown_dimension_scaling(
     mc_reps: int = 100,
     n_fixed_spectral: int = 400,
     n_eigs_to_save: int = 10,
+    spike_case: Optional[str] = None,
 ) -> Dict[str, pd.DataFrame]:
     """Brown dimension-scaling experiment with separated sampling regimes.
 
@@ -1157,6 +1213,8 @@ def run_brown_dimension_scaling(
     factor-count scaling use fixed q=p/n through ``n=round(p/cfg.q)``.  The PR
     tables store the first ``n_eigs_to_save`` eigenvectors individually.
     """
+    generator = make_brown_returns if spike_case is None else lambda c: make_spike_returns(c, spike_case)
+    rank = brown_cfg.K if spike_case is None else int(spike_case != "noise")
     spectral_rows: List[Dict[str, float]] = []
     count_rows: List[Dict[str, float]] = []
     pr_group_rows: List[Dict[str, float]] = []
@@ -1196,71 +1254,79 @@ def run_brown_dimension_scaling(
                 var_e=brown_cfg.var_e,
                 seed=make_replication_seed(brown_cfg.seed, p, rep),
             )
-            R_spectral = make_brown_returns(spectral_cfg)
+            R_spectral = generator(spectral_cfg)
             eigvals_spectral, _ = brown_cov_eigendecomp_from_returns(R_spectral, demean=False)
             eig_store.append(eigvals_spectral[:n_eigs_to_save])
 
             # Figures brown_fig_dimension_pr_scaling and factor-count scaling: fixed q.
             q_cfg = _brown_fixed_q_config(brown_cfg, cfg.q, p, rep)
-            R_q = make_brown_returns(q_cfg)
+            R_q = generator(q_cfg)
             _eigvals_q, eigvecs_q = brown_cov_eigendecomp_from_returns(R_q, demean=False)
             pr = participation_ratio_over_p_all(eigvecs_q)
 
             for j in range(1, min(int(n_eigs_to_save), len(pr)) + 1):
                 pr_by_eig[j].append(float(pr[j - 1]))
 
-            if p > brown_cfg.K:
-                pr_bulk_all.extend(pr[brown_cfg.K:].tolist())
+            if p > rank:
+                pr_bulk_all.extend(pr[rank:].tolist())
 
-            one = _dimension_one_detection(R_q, cfg, onatski_table, tw_table, include_ablations=True)
+            one = _dimension_one_detection(R_q, cfg, onatski_table, tw_table, include_ablations=True, spike_case=spike_case)
             one["rep"] = int(rep)
             count_rows.append(one)
 
         eig_mat = np.vstack(eig_store)
-        pop = brown_population_eig_formula(
-            p,
-            brown_cfg.K,
-            brown_cfg.b,
-            brown_cfg.var_f,
-            brown_cfg.var_b,
-            brown_cfg.var_e,
-        )
-        mp_edge_fixed_n = brown_mp_upper_edge(p, int(n_fixed_spectral), brown_cfg.var_e)
-
-        row: Dict[str, float] = {
-            "p": int(p),
-            "n": int(n_fixed_spectral),
-            "q_eff": float(p) / float(n_fixed_spectral),
-            "mc_reps": int(mc_reps),
-            "standardize_for_counts": int(bool(cfg.standardize)),
-            "mp_edge": mp_edge_fixed_n,
-            "lambda_plus_mean": mp_edge_fixed_n,
-            "harding_pc": pc_fixed_n,
-            "harding_pc_fixed_n": pc_fixed_n,
-            "harding_pc_fixed_q": pc_fixed_q,
-            "harding_score": p / pc_fixed_n if np.isfinite(pc_fixed_n) and pc_fixed_n > 0 else np.nan,
-            "harding_weak_spike_region": int(p >= pc_fixed_n),
-            "pop_lam_1": float(pop[0]),
-            "pop_lam_2": float(pop[1]) if p > 1 else np.nan,
-            "pop_lam_p": float(pop[-1]),
-            "hard_lam_1": brown_harding_leading_eig(
-                int(n_fixed_spectral),
+        if spike_case is not None:
+            excess = spike_excess(spectral_cfg) if rank else 0.0
+            row = {"p": p, "n": int(n_fixed_spectral), "mc_reps": mc_reps,
+                   "pop_lam_1": 1 + excess, "mp_edge": mp_edges(p / n_fixed_spectral)[1],
+                   "support": spike_support(spike_case, p), "population_excess": excess,
+                   "reference_pc_fixed_q": pc_fixed_q if rank else np.nan,
+                   "reference_pc_fixed_n": pc_fixed_n if rank else np.nan}
+        else:
+            pop = brown_population_eig_formula(
                 p,
                 brown_cfg.K,
                 brown_cfg.b,
                 brown_cfg.var_f,
                 brown_cfg.var_b,
                 brown_cfg.var_e,
-            ),
-            "hard_lam_2_to_k": brown_harding_weak_spike_eig_or_nan(
-                int(n_fixed_spectral),
-                p,
-                pc_fixed_n,
-                brown_cfg.var_f,
-                brown_cfg.var_b,
-                brown_cfg.var_e,
-            ),
-        }
+            )
+            mp_edge_fixed_n = brown_mp_upper_edge(p, int(n_fixed_spectral), brown_cfg.var_e)
+
+            row: Dict[str, float] = {
+                "p": int(p),
+                "n": int(n_fixed_spectral),
+                "q_eff": float(p) / float(n_fixed_spectral),
+                "mc_reps": int(mc_reps),
+                "standardize_for_counts": int(bool(cfg.standardize)),
+                "mp_edge": mp_edge_fixed_n,
+                "lambda_plus_mean": mp_edge_fixed_n,
+                "harding_pc": pc_fixed_n,
+                "harding_pc_fixed_n": pc_fixed_n,
+                "harding_pc_fixed_q": pc_fixed_q,
+                "harding_score": p / pc_fixed_n if np.isfinite(pc_fixed_n) and pc_fixed_n > 0 else np.nan,
+                "harding_weak_spike_region": int(p >= pc_fixed_n),
+                "pop_lam_1": float(pop[0]),
+                "pop_lam_2": float(pop[1]) if p > 1 else np.nan,
+                "pop_lam_p": float(pop[-1]),
+                "hard_lam_1": brown_harding_leading_eig(
+                    int(n_fixed_spectral),
+                    p,
+                    brown_cfg.K,
+                    brown_cfg.b,
+                    brown_cfg.var_f,
+                    brown_cfg.var_b,
+                    brown_cfg.var_e,
+                ),
+                "hard_lam_2_to_k": brown_harding_weak_spike_eig_or_nan(
+                    int(n_fixed_spectral),
+                    p,
+                    pc_fixed_n,
+                    brown_cfg.var_f,
+                    brown_cfg.var_b,
+                    brown_cfg.var_e,
+                ),
+            }
 
         for j in range(n_eigs_to_save):
             stats = summarize_values(eig_mat[:, j])
@@ -1283,7 +1349,7 @@ def run_brown_dimension_scaling(
                     "p": int(p),
                     "n": int(n_q),
                     "q_eff": float(q_eff),
-                    "harding_pc_fixed_q": pc_fixed_q,
+                    **({"harding_pc_fixed_q": pc_fixed_q} if spike_case is None else {}),
                     "group": f"eig_{j}",
                     "eig_index": int(j),
                     "mean": stats["mean"],
@@ -1301,7 +1367,7 @@ def run_brown_dimension_scaling(
                     "p": int(p),
                     "n": int(n_q),
                     "q_eff": float(q_eff),
-                    "harding_pc_fixed_q": pc_fixed_q,
+                    **({"harding_pc_fixed_q": pc_fixed_q} if spike_case is None else {}),
                     "mean": float(np.nanmean(arr)),
                     "q05": float(np.nanquantile(arr, 0.05)),
                     "q25": float(np.nanquantile(arr, 0.25)),
@@ -1313,13 +1379,13 @@ def run_brown_dimension_scaling(
             )
 
         print(
-            f"[brown dimension] p={p}, n_spectral={n_fixed_spectral}, "
+            f"[{spike_case or 'brown'} dimension] p={p}, n_spectral={n_fixed_spectral}, "
             f"n_q={n_q}, q={q_eff:.3f}, MC={mc_reps}"
         )
 
     count_summary = _summarize_dimension_replications(
         count_rows,
-        BROWN_COUNT_METHODS,
+        (*BROWN_COUNT_METHODS, "mp_fixed_no_pr") if spike_case else BROWN_COUNT_METHODS,
     )
     return {
         "dimension_spectral_scaling": pd.DataFrame(spectral_rows),
@@ -1521,6 +1587,7 @@ def plot_dimension_spectral_scaling(
     true_k: int = 4,
     n_eigs_to_plot: int = 10,
     semilog=None,
+    unit_noise=False,
 ) -> None:
     if spectral.empty:
         return
@@ -1550,7 +1617,7 @@ def plot_dimension_spectral_scaling(
     )
 
 
-    if semilog==None:
+    if semilog==None or unit_noise:
         ax.plot(
             x,
             df["mean_eig_1"],
@@ -1655,7 +1722,8 @@ def plot_dimension_spectral_scaling(
     
     if semilog=="yes":
         ax.set_yscale('log')
-        ax.set_ylim(top=0.03)
+        if not unit_noise:
+            ax.set_ylim(top=0.03)
         ax.legend(loc="best", frameon=True, fontsize=8)
     else:
         ax.legend(loc="upper left", frameon=True, fontsize=8)
@@ -1684,6 +1752,7 @@ def plot_dimension_factor_count_scaling(
         ("global_auto", "IGF", 1.3),
         ("mp_iterative_no_pr", "Iterative MP without PR", 1.3),
         ("mp_fixed_pr", "Fixed MP with PR", 1.3),
+        ("mp_fixed_no_pr", "Fixed MP without PR", 1.3),
     ]
     for method, label, lw in specs:
         sub = summary_long[summary_long["method"] == method].sort_values("p")
@@ -2014,105 +2083,71 @@ def make_dimension_scaling_figures(
         )
 
 
-def run_pr_localization(cfg: WindowConfig, seed: int, mc_reps: int, p: int = 400):
-    """Paired one-factor correlation models with matched population top eigenvalues."""
-    n = int(round(p / cfg.q))
-    q = p / n
-    scenarios = [("noise", 0, 0.0)]
-    for multiple in (0.75, 1.0, 1.25, 2.0, 4.0):
-        scenarios.extend([("extended", p, multiple), ("localized", p // 10, multiple)])
+def calibration_table(reps, groups):
     rows = []
-    for rep in range(mc_reps):
-        rep_seed = make_replication_seed(seed, p, rep, offset=3_000_000)
-        rng = np.random.default_rng(rep_seed)
-        noise = rng.standard_normal((p, n))
-        factor = rng.standard_normal(n)
-        for scenario, support, multiple in scenarios:
-            excess = multiple * np.sqrt(q)
-            X = noise.copy()
-            if support:
-                rho = excess / (support - 1)
-                if not 0 <= rho < 1:
-                    raise ValueError("Spike strength is incompatible with its support.")
-                X[:support] = np.sqrt(1 - rho) * noise[:support] + np.sqrt(rho) * factor
-            counts, history = _dimension_igf_counts(
-                X, cfg, include_ablations=True, standardize=cfg.standardize,
-            )
-            lead = history.iloc[0]
-            rows.append({
-                "rep": rep, "seed": rep_seed, "p": p, "n": n, "q": q,
-                "tau": cfg.pr_fraction_min, "scenario": scenario, "support": support,
-                "strength_multiple": multiple, "population_lambda1": 1 + excess,
-                "population_spike_pr_over_p": support / p if support else np.nan,
-                "sample_lambda1": lead.eigenvalue, "initial_edge": lead.lambda_plus,
-                "lead_pr_over_p": lead.pr_over_p, "lead_mp": int(lead.spectral_detect),
-                "lead_joint": int(lead.detect), **counts,
-            })
-    reps = pd.DataFrame(rows)
-    groups = ["scenario", "strength_multiple", "population_lambda1"]
-    summary = reps.groupby(groups, as_index=False).agg(
-        replications=("rep", "size"), lead_candidates=("lead_mp", "sum"),
-        lead_retained=("lead_joint", "sum"), candidates=("mp_iterative_no_pr", "sum"),
-        retained=("global_auto", "sum"), reps_any_joint=("global_auto", lambda x: (x > 0).sum()),
-    )
-    summary["lead_mp_rate"] = summary.lead_candidates / summary.replications
-    summary["lead_joint_rate"] = summary.lead_retained / summary.replications
-    summary["lead_retention"] = summary.lead_retained / summary.lead_candidates.replace(0, np.nan)
-    summary["candidate_retention"] = summary.retained / summary.candidates.replace(0, np.nan)
-    summary["any_joint_rate"] = summary.reps_any_joint / summary.replications
-    method_rows = []
-    for keys, group in reps.groupby(groups):
-        for method in IGF_METHODS:
-            stats = summarize_values(group[method])
-            method_rows.append({
-                **dict(zip(groups, keys)), "method": method, "replications": len(group),
-                "mean": stats["mean"], "ci95_lo": stats["ci95_lo"], "ci95_hi": stats["ci95_hi"],
-                "any_detection_rate": (group[method] > 0).mean(),
-            })
-    return reps, summary, pd.DataFrame(method_rows)
+    for key, g in reps.groupby(groups):
+        selected = g.lead_mp.astype(bool)
+        for tau in PR_GRID:
+            kept = selected & (g.lead_pr >= tau)
+            rows.append({groups: key, "tau": tau, "samples": len(g),
+                         "spectral": int(selected.sum()), "joint": int(kept.sum()),
+                         "joint_rate": kept.mean(),
+                         "retention": kept.sum() / selected.sum() if selected.any() else np.nan,
+                         "mean_overlap2": g.loc[selected, "lead_overlap2"].mean()})
+    return pd.DataFrame(rows)
 
 
-def plot_pr_localization(summary: pd.DataFrame, methods: pd.DataFrame, fig_dir: Path):
+def plot_window_model(mode, pack, fig, truth, tau):
+    axis = "date" if mode == "empirical" else "window"
+    plot_counts(pack["counts"], fig / f"{mode}_fig_counts_comparison", truth, axis)
+    plot_pr_sensitivity_mean(pack["global_summary"], fig / f"{mode}_fig_pr_sensitivity_mean_median", truth)
+    plot_pr_sensitivity_boxplot(pack["counts_by_window"], fig / f"{mode}_fig_pr_sensitivity_boxplot", truth)
+    plot_window_pr_first_components(pack["window_pr_profile_summary"], fig / f"{mode}_fig_window_pr_first_components",
+                                    pr_threshold=tau, n_components=5, x_axis=axis)
+    plot_window_pr_heatmap(pack["window_pr_profile_long"], fig / f"{mode}_fig_window_pr_heatmap", max_components=10)
+
+
+def plot_spike_dimension(mode, pack, fig):
+    target = int(mode == "extended")
+    spec = pack.get("dimension_spectral_scaling")
+    if spec is not None:
+        pc_n = spec.reference_pc_fixed_n.iloc[0]
+        for suffix, log in [("", None), ("_log", "yes")]:
+            plot_dimension_spectral_scaling(spec, fig / f"{mode}_fig_dimension_spectral_scaling{suffix}",
+                                           pc=pc_n, true_k=1, semilog=log, unit_noise=True)
+    pc_q = spec.reference_pc_fixed_q.iloc[0] if spec is not None else None
+    plot_dimension_factor_count_scaling(pack["dimension_factor_count_summary_long"],
+                                        fig / f"{mode}_fig_dimension_factor_count_scaling", target, pc_q)
+    if "dimension_pr_group_summary" in pack:
+        plot_participation_ratio_dimension_scaling(pack["dimension_pr_group_summary"],
+            pack["dimension_pr_bulk_quantiles"], fig / f"{mode}_fig_dimension_pr_scaling",
+            factor_k_ref=int(mode != "noise"), pc=pc_q, n_components=5, ymin=0.01)
+    cal = pack["calibration"]
     set_publication_style()
-    fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
-    for ax, column, label in zip(
-        axes, ("lead_mp_rate", "lead_retention"),
-        ("Leading mode passes MP", "Leading mode passes PR given MP"),
-    ):
-        for scenario in ("extended", "localized"):
-            g = summary[summary.scenario == scenario].sort_values("strength_multiple")
-            ax.plot(g.strength_multiple, g[column], marker="o", label=scenario.capitalize())
-        null = summary.loc[summary.scenario == "noise", column].iloc[0]
-        if pd.notna(null):
-            ax.axhline(null, color="0.45", ls=":", label="Noise control")
-        ax.axvline(1, color="0.65", ls="--", lw=1)
-        ax.set(xlabel=r"Population spike excess / $\sqrt{p/n}$", title=label, ylim=(-0.03, 1.03))
-        ax.legend(fontsize=8)
+    graph, axes = plt.subplots(1, 2, figsize=(9, 3.7), sharey=True)
+    for tau, g in cal.groupby("tau"):
+        for ax, col in zip(axes, ("joint_rate", "retention")):
+            ax.plot(g.p, g[col], label=f"{tau:.2f}", linewidth=2 if tau == 0.3 else 1)
+    for ax, title in zip(axes, ("Leading mode passes MP and PR", "PR retention given MP")):
+        ax.set(title=title, xlabel="p", ylim=(-0.02, 1.02))
     axes[0].set_ylabel("Monte Carlo fraction")
-    fig.tight_layout()
-    savefig_dual(fig, fig_dir / "pr_retention")
+    axes[1].legend(title="τ", fontsize=7, ncols=2)
+    graph.tight_layout()
+    savefig_dual(graph, fig / f"{mode}_fig_dimension_tau_calibration")
 
-    fig, axes = plt.subplots(1, 3, figsize=(12, 3.8), sharey=True)
-    for ax, scenario in zip(axes, ("extended", "localized", "noise")):
-        for method, label in IGF_METHODS.items():
-            g = methods[(methods.scenario == scenario) & (methods.method == method)]
-            g = g.sort_values("strength_multiple")
-            if scenario == "noise":
-                # One null estimate per method: separate the three intervals on the x-axis.
-                x = [list(IGF_METHODS).index(method)]
-                ax.errorbar(x, g["mean"], yerr=[g["mean"] - g.ci95_lo, g.ci95_hi - g["mean"]],
-                            fmt="o", capsize=3)
-            else:
-                x = g.strength_multiple.to_numpy(float)
-                ax.plot(x, g["mean"], marker="o", label=label)
-                ax.fill_between(x, g.ci95_lo.to_numpy(float), g.ci95_hi.to_numpy(float), alpha=0.12)
-        ax.set_title(scenario.capitalize())
-        if scenario == "noise":
-            ax.set_xticks(range(3), ["IGF", "Iter. MP\nno PR", "Fixed MP\nwith PR"])
-        else:
-            ax.axvline(1, color="0.65", ls="--", lw=1)
-            ax.set_xlabel(r"Population spike excess / $\sqrt{p/n}$")
-    axes[0].set_ylabel("Mean number selected")
-    axes[0].legend(fontsize=8)
-    fig.tight_layout()
-    savefig_dual(fig, fig_dir / "factor_count_ablations")
+
+def paired_ablation_summary(replications, target):
+    """Within-replication effects on absolute error relative to the global-count target."""
+    rows = []
+    for p, g in replications.groupby("p"):
+        err_full = (g.global_auto - target).abs()
+        for method in ("mp_iterative_no_pr", "mp_fixed_pr"):
+            gain = (g[method] - target).abs() - err_full
+            stats = summarize_values(gain)
+            rows.append({"p": p, "target": target, "comparator": method, "replications": len(g),
+                         "mean_error_reduction": stats["mean"],
+                         "ci95_lo": stats["ci95_lo"] if len(g) > 1 else np.nan,
+                         "ci95_hi": stats["ci95_hi"] if len(g) > 1 else np.nan,
+                         "improved": (gain > 0).mean(), "worsened": (gain < 0).mean(),
+                         "tied": (gain == 0).mean()})
+    return pd.DataFrame(rows)

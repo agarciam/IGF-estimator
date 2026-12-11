@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pandas as pd
@@ -28,7 +28,8 @@ from function import (
     load_critical_tables,
     load_empirical_returns,
     make_brown_returns,
-    make_window_analysis_figures,
+    make_spike_returns, plot_window_model, plot_pr_sensitivity_overlay,
+    selected_modes, MODEL_CHOICES, SPIKE_CASES, PR_GRID, calibration_table, write_table, critical_value_path,
     run_detection_pipeline,
     run_pr_sensitivity,
     run_window_pr_profiles,
@@ -66,22 +67,6 @@ WINDOW = WindowConfig(
     standardize=True,
 )
 
-PR_GRID = [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40]
-
-
-def load_brown_and_empirical_returns(price_file: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    empirical_returns = load_empirical_returns(
-        price_file=price_file,
-        start_date=START_DATE,
-        end_date=END_DATE,
-        missing_ratio_pct=MISSING_RATIO_PCT,
-    )
-    brown_index = empirical_returns.index[: BROWN.n] if len(empirical_returns.index) >= BROWN.n else None
-    brown_columns = empirical_returns.columns[: BROWN.p] if empirical_returns.shape[1] >= BROWN.p else None
-    brown_returns = make_brown_returns(BROWN, index=brown_index, columns=brown_columns)
-    return brown_returns, empirical_returns
-
-
 def run_window_mode(
     mode: str,
     returns: pd.DataFrame,
@@ -94,7 +79,8 @@ def run_window_mode(
     print(f"Window analysis: {mode}")
     print(f"returns shape: T={returns.shape[0]}, N={returns.shape[1]}")
 
-    base = run_detection_pipeline(returns, window_cfg, onatski_table, tw_table)
+    case = mode if mode in SPIKE_CASES else None
+    base = run_detection_pipeline(returns, window_cfg, onatski_table, tw_table, case)
 
     sens = run_pr_sensitivity(
         returns=returns,
@@ -103,6 +89,8 @@ def run_window_mode(
         tw_table=tw_table,
         pr_grid=PR_GRID,
         true_r=true_r,
+        spike_case=case,
+        base=base,
     )
 
     pr_windows = run_window_pr_profiles(returns=returns, cfg=window_cfg)
@@ -124,7 +112,12 @@ def main() -> None:
     parser.add_argument("--price-file", default=None)
     parser.add_argument("--skip-figures", action="store_true")
     parser.add_argument("--no-standardize", action="store_true")
+    parser.add_argument("--model", choices=MODEL_CHOICES, default="all")
+    parser.add_argument("--spike-case", choices=("all", *SPIKE_CASES), default="all")
+    parser.add_argument("--max-windows", type=int, default=WINDOW.m)
     args = parser.parse_args()
+    if args.max_windows < 1:
+        parser.error("--max-windows must be positive")
 
     start = time.time()
     project_dir = Path(args.project_dir).resolve()
@@ -139,72 +132,43 @@ def main() -> None:
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     onatski_table, tw_table = load_critical_tables(data_dir)
-    window_cfg = WindowConfig(**{**asdict(WINDOW), "standardize": not args.no_standardize})
-    brown_returns, empirical_returns = load_brown_and_empirical_returns(price_file)
-
-    brown_pack = run_window_mode(
-        "brown",
-        brown_returns,
-        BROWN.K,
-        onatski_table,
-        tw_table,
-        window_cfg=window_cfg,
-    )
-    empirical_pack = run_window_mode(
-        "empirical",
-        empirical_returns,
-        None,
-        onatski_table,
-        tw_table,
-        window_cfg=window_cfg,
-    )
-
-    save_mode_tables("brown", brown_pack, table_dir)
-    save_mode_tables("empirical", empirical_pack, table_dir)
-    save_additional_mode_tables("brown", brown_pack, table_dir)
-    save_additional_mode_tables("empirical", empirical_pack, table_dir)
-
-    brown_pc = (window_cfg.q ** 0.5) * BROWN.var_e / (BROWN.var_f * BROWN.var_b)
-
-    if not args.skip_figures:
-        make_window_analysis_figures(
-            brown_pack=brown_pack,
-            empirical_pack=empirical_pack,
-            fig_dir=fig_dir,
-            brown_true_r=BROWN.K,
-            pr_threshold=window_cfg.pr_fraction_min,
-        )
-
-    elapsed = time.time() - start
-    save_json(
-        {
-            "section": "window_analysis",
-            "elapsed_seconds": elapsed,
-            "start_date": START_DATE,
-            "end_date": END_DATE,
-            "missing_ratio_pct": MISSING_RATIO_PCT,
-            "brown_config": asdict(BROWN),
-            "window_config": asdict(window_cfg),
-            "pr_grid": PR_GRID,
-            "brown_window_pc": brown_pc,
-            "price_file": str(price_file),
-            "sha256_price_file": sha256_file(price_file),
-            "sha256_onatski_table": sha256_file(data_dir / "tabla_onatski.csv"),
-            "sha256_tracy_widom_table": sha256_file(data_dir / "tabla_tracy_widom.csv"),
-            "brown_shape": list(brown_returns.shape),
-            "empirical_shape": list(empirical_returns.shape),
-            "brown_n_windows": int(len(brown_pack["counts"])),
-            "empirical_n_windows": int(len(empirical_pack["counts"])),
-            "tables_dir": str(table_dir),
-            "figures_dir": str(fig_dir),
-        },
-        log_path,
-    )
-
-    print("\nSaved window-analysis outputs to:")
-    print(f"  tables:  {table_dir}")
-    print(f"  figures: {fig_dir}")
-    print(f"Elapsed seconds: {elapsed:.2f}")
+    window_cfg = replace(WINDOW, standardize=not args.no_standardize, m=args.max_windows)
+    modes = selected_modes(args.model, args.spike_case)
+    empirical = (load_empirical_returns(price_file, START_DATE, END_DATE, MISSING_RATIO_PCT)
+                 if "empirical" in modes else None)
+    summaries = {}
+    meta = {"section": "window_analysis", "models": modes, "brown_config": asdict(BROWN),
+            "window_config": asdict(window_cfg), "pr_grid": PR_GRID, "start_date": START_DATE,
+            "end_date": END_DATE, "missing_ratio_pct": MISSING_RATIO_PCT,
+            "tables_dir": str(table_dir), "figures_dir": str(fig_dir)}
+    for filename in ("tabla_onatski.csv", "tabla_tracy_widom.csv"):
+        meta[filename] = sha256_file(critical_value_path(data_dir, filename))
+    for mode in modes:
+        if mode == "brown":
+            index = empirical.index if empirical is not None and len(empirical) >= BROWN.n else None
+            cols = empirical.columns if empirical is not None and empirical.shape[1] >= BROWN.p else None
+            returns = make_brown_returns(BROWN, index, cols)
+            truth = BROWN.K
+        elif mode == "empirical":
+            returns, truth = empirical, None
+            meta.update(price_file=str(price_file), sha256_price_file=sha256_file(price_file))
+        else:
+            returns, truth = make_spike_returns(BROWN, mode), int(mode == "extended")
+        pack = run_window_mode(mode, returns, truth, onatski_table, tw_table, window_cfg)
+        save_mode_tables(mode, pack, table_dir)
+        save_additional_mode_tables(mode, pack, table_dir)
+        if mode in SPIKE_CASES:
+            write_table(calibration_table(pack["counts"], "p"), table_dir / f"{mode}_calibration.csv")
+        if not args.skip_figures:
+            plot_window_model(mode, pack, fig_dir, truth, window_cfg.pr_fraction_min)
+        summaries[mode] = pack["global_summary"]
+        meta[f"{mode}_shape"] = list(returns.shape)
+        meta[f"{mode}_n_windows"] = len(pack["counts"])
+    if not args.skip_figures and {"brown", "empirical"} <= summaries.keys():
+        plot_pr_sensitivity_overlay(summaries["brown"], summaries["empirical"],
+                                    fig_dir / "brown_vs_empirical_fig_pr_sensitivity_overlay", BROWN.K)
+    meta["elapsed_seconds"] = time.time() - start
+    save_json(meta, log_path)
 
 
 if __name__ == "__main__":

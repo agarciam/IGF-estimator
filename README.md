@@ -1,74 +1,46 @@
-# Brown/Empirical RMT Factor-Count Scripts
+# IGF experiments
 
-This folder contains the repository-ready scripts for the separated analyses.
+Run from the directory containing the scripts with Python, NumPy, pandas and Matplotlib. Both simulation entry points start from raw inputs or fresh random draws. Tables and figures are written to `outputs_<run-id>/{tables,figures}/<section>/`. Reusing a run ID overwrites matching artifacts. Use different IDs for previews and manuscript runs.
 
-## Main scripts
-
-- `main_windows.py`: rolling-window factor-count analysis, PR-threshold sensitivity, and compact PR figures for the first ten eigenvectors.
-- `main_dimension_scaling.py`: p-dimension scaling analysis.
-- `replot.py`: regenerates figures only from saved CSV tables.
-- `function.py`: shared utilities, simulation code, estimators, table writers, and figure functions.
-
-## Dimension-scaling conventions
-
-The Brown dimension-scaling section uses two regimes:
-
-1. `brown_fig_dimension_spectral_scaling`: fixed sample size `n=400`.
-2. `brown_fig_dimension_pr_scaling` and `brown_fig_dimension_factor_count_scaling`: fixed aspect ratio `q=p/n=0.5`. The PR figure stores and plots `PR/p` for `u_1,...,u_10` individually.
-
-The fixed-q critical dimension is computed as
-
-`p_c = sqrt(q) * var_e / (var_f * var_b)`.
-
-For the default Brown parameters and `q=0.5`, this gives approximately `p_c = 251.739`.
-
-The fixed-n spectral reference is computed separately as
-
-`p_c = (var_e / (var_f * var_b))**2 / n_fixed_spectral`.
-
-For `n_fixed_spectral=400`, this gives approximately `p_c = 316.863`.
-
-## Run examples
+## Quick local preview
 
 ```bash
-python main_windows.py --run-id baseline
-python main_dimension_scaling.py --run-id baseline
-python replot.py --output-dir outputs_baseline --section all
+python main_dimension_scaling.py --model spike --run-id quick --dimension-mc-reps 3 --p-grid 200 250 400
+python main_windows.py --model spike --run-id quick --max-windows 5
 ```
 
-## Rolling-window PR convention
+Add `--spike-case extended` to either command for the extended factor alone. The other choices are `localized`, `noise`, and `all` (default). An integer replication count of 1 or more is accepted. A single draw has no estimable Monte Carlo standard error. Small runs are for inspecting files and plots. The window parameter controls overlapping windows in one synthetic trajectory, independently of the Monte Carlo replication count.
 
-The rolling-window PR summary stores `PR/p` for the first ten eigenvectors (`u_1,...,u_10`) individually. Brown window plots use window numbers on the x-axis because their dates are synthetic. Empirical window plots keep calendar window-end dates.
-
-## Figure 3 ablations
-
-The Brown fixed-q factor-count tables include the full IGF estimator, iterative MP without PR (`mp_iterative_no_pr`), and the initial MP edge with PR (`mp_fixed_pr`). All three use the same matrix in each replication. The iterative search stops at the first spectral failure. A PR failure excludes that mode and the search continues. The fixed-edge variant uses the initial noise estimate at every rank up to the same search limit.
-
-## Run both synthetic ablations from scratch
+## Manuscript runs
 
 ```bash
-python main_dimension_scaling.py --run-id ablations --ablations-only --dimension-mc-reps 100
+python main_dimension_scaling.py --model all --run-id full
+python main_windows.py --model all --run-id full
 ```
 
-Every invocation regenerates the matrices and estimates all three methods in both models. The fixed seeds reproduce the same samples on repeat runs. No saved simulation tables, previous Figure 3, or empirical prices are required. The optional classical Brown comparisons use the original critical-value files in `data/`. Use a new run ID to keep separate runs. The default full dimension-scaling analysis also includes both experiments and requires its usual empirical inputs. The narrower `--brown-factor-count-only` option still regenerates just the Figure 3 PNG from new Brown draws.
+Both scripts accept `--model all|empirical|brown|spike`, `--project-dir`, `--price-file`, `--skip-figures`, and `--no-standardize`. The empirical analysis requires the project's raw `data/sp500_2022.pkl` or an explicit price file. Brown and spike can each run independently with only this package. In a combined run Brown uses the empirical calendar/column labels when available, as in the original. In standalone Brown runs dates are synthetic and the draws use the same seed. For the classical tests, existing files in `data/` take precedence over the two packaged critical-value tables in `critical_values/`. Keep the project's original tables for exact replication of its classical comparisons. The metadata records the table hashes used.
 
-Brown uses the original grid p = 200, 210, ..., 800 at q = 0.5. Its raw counts and method summaries are in `tables/dimension_scaling/`, with the original Figure 3 output name. Each replication in both models records the same three method columns. Each method is applied to the same sample spectrum within that replication. The iterative and fixed edges coincide at the first rank, so the two PR-based variants can differ only at later ranks.
-
-To regenerate just the synthetic figures from existing tables in a separate rendering step:
+The dimension runner also accepts `--ablations-only` for synthetic models (Brown factor counts and the integrated spike study), and the original `--brown-factor-count-only` for the Figure 3 PNG. To redraw results without simulation:
 
 ```bash
-python replot.py --output-dir outputs_ablations --section ablations
+python replot.py --output-dir outputs_full --model spike --section dimension_scaling
+python replot.py --output-dir outputs_full --model all --section window_analysis
 ```
 
-## Controlled PR localization experiment
+## Comparable designs
 
-The new model uses 400 assets, 800 observations, at least 100 independent replications, and the existing IGF detector with its default PR threshold of 0.30. Use `--skip-figures` for tables only or `--no-standardize` for sample covariance. The default analyzes sample correlations.
+- **Dimension scaling.** Default p = 200, 210, ..., 800 with 100 independent Monte Carlo replications for each synthetic design. As in Brown, the spectral figures use n = 400 and the uncentered second moment. The component PR profiles use that same second-moment convention with n = round(p/q), q = 0.5. Factor counts and calibration use the centered, sample-standardized detector matrix by default. PR profiles save the first ten components individually. Both synthetic models receive the same classical comparisons (MP upper edge, Tracy–Widom and Onatski) and IGF ablations.
+- **Windows.** Synthetic returns have 417 columns and 4,530 observations. Use up to 185 windows of length 834, advancing by 20 observations. Each scenario uses the Brown plotting conventions for count comparison, mean/median and boxplots across the seven PR thresholds, first-component profiles and heatmaps. Classical tests use the original 1%, 5%, and 10% levels. Window averages and dispersions describe overlapping windows; the independent dimension replications supply Monte Carlo uncertainty.
+- **Common random numbers.** Within a spike replication and sampling regime the extended, localized and noise cases share Gaussian errors and the signal cases share a factor innovation. Within any case all ablations use the same sample spectrum. Window sensitivity reuses the eigenvector histories because the spectral stopping rule is independent of the PR threshold.
 
-Each replication shares the Gaussian noise matrix and factor series across both support sizes and all strengths. The extended factor loads equally on all 400 assets and the localized factor on 40. For support size s, supported assets have returns sqrt(1-rho) times independent standard noise plus sqrt(rho) times the shared standard factor. Other assets contain independent standard noise. Setting rho = d/(s-1) gives unit population variances and the same leading population eigenvalue 1+d for both supports, including after population standardization. The remaining eigenvalues are 1-rho on the s-1 block contrasts and 1 outside the block. The two models therefore match the leading spike while their finite-dimensional bulk spectra differ. Population PR/p of the spike is 1 or 0.1. Spike excess d ranges over 0.75, 1, 1.25, 2 and 4 times sqrt(p/n), the unit-noise BBP reference. Pure noise is evaluated once per replication and has no designated population spike direction.
+## Spike model and BBP reference
 
-Outputs are under `outputs_<run-id>/tables/pr_localization/`:
+The extended case is the primary new signal. The localized and pure-noise controls assess specificity. At dimension p, choose support s=p or s=round(0.1p). Set d(p)=p var_f var_b / var_e using the Brown parameters. For supported assets use independent standard Gaussian errors with coefficient sqrt(1-rho) and one shared standard Gaussian factor with coefficient sqrt(rho), where rho=d(p)/(s-1). Outside the support use standard noise. Both signal cases have unit population variances, the same leading eigenvalue 1+d(p), and population PR/p=s/p. The remaining eigenvalues are 1-rho on the s-1 block contrasts and 1 elsewhere. Thus the finite-dimensional bulk spectra differ. The noise control has identity covariance and no population spike direction.
 
-- `replications.csv` contains the seed, scenario, support, population spike parameters, sample leading eigenvalue, initial MP edge, leading PR/p, leading decisions and total counts.
-- `summary.csv` gives the leading MP selection rate, joint MP-and-PR rate and conditional retention (leading modes passing both divided by leading modes passing MP). It also reports pooled retention across all spectral candidates and the fraction of replications with any joint detection. A zero conditional denominator is recorded as missing. Use the raw numerators and denominators when assessing the noise control or near-threshold estimates.
-- `factor_count_summary_long.csv` reports mean counts, Monte Carlo 95% intervals for the mean, and the fraction of replications with any detection for each of the three methods. The figure `factor_count_ablations` plots counts for the extended, localized and noise scenarios. Both signal scenarios have one population spike. Only the extended spike meets the population participation requirement.
-- The two-panel figure in `figures/pr_localization/` compares spectral selection with conditional PR retention of the leading sample mode. Horizontal dotted lines show the pure-noise rates; the vertical line marks the BBP reference. For the noise control, the fraction with any joint detection is a replication-level false-positive rate. For a weak spike, selection of the leading sample mode alone does not establish recovery of its population direction.
+The dimension sweep changes spike strength as in the Brown weak-spike design. The unit-noise BBP benchmark d(p)=sqrt(p/n) gives p near 252 at fixed q and 317 at fixed n. These are reference lines, not exact finite-sample critical dimensions for the block spectra. The localized case has one latent factor and zero global factors at tau=0.30. Its count reference and error summaries use the latter target. Classical procedures count spectral signals regardless of their participation.
+
+## Reading the reviewer diagnostics
+
+1. **Contribution of each step.** In `tables/dimension_scaling/<mode>_paired_ablations.csv`, positive mean error reduction means full IGF is closer to the specified target. Comparisons against `mp_iterative_no_pr` isolate the participation filter. Comparisons against `mp_fixed_pr` isolate recalibration. The spike model additionally records `mp_fixed_no_pr` as the fourth cell of the two-by-two design. The fixed and iterative edges agree at rank one; their effect on counts can begin only at later ranks. Monte Carlo intervals for counts and paired differences are approximate 95% intervals for means.
+2. **What PR measures.** In each spike case, `<mode>_calibration.csv` reports the number of spectral candidates at rank one, the number also passing PR, the joint rate, and the conditional retention at each threshold from 0.10 to 0.40. The conditional rate is missing when there are no candidates. The dimension figure plots these rates by p. The window section reports the analogous descriptive rates across windows. The raw tables include leading PR/p and squared overlap with the known population direction (undefined under pure noise). Near BBP, overlap helps distinguish a retained eigenvector from recovery of the planted direction.
+3. **Interpretation of tau.** Compare retention of the extended mode with retention in both controls at the prespecified tau=0.30 and its neighboring values. When weak and noise modes both have PR/p tending to 1/3, the PR cutoff alone admits both asymptotically. The localized control asks whether participation can screen a spectrally selected, narrow factor. The noise control quantifies how frequently delocalized noise survives both filters. The sweep characterizes finite-sample tradeoffs; it does not select or validate a universal optimal threshold.
