@@ -13,13 +13,17 @@ Outputs are saved under:
 
 Run:
   python main_dimension_scaling.py --run-id baseline
+
+Run both synthetic ablation experiments from scratch:
+  python main_dimension_scaling.py --ablations-only --run-id ablations
 """
 
 from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import asdict
+
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from function import (
@@ -30,10 +34,16 @@ from function import (
     load_empirical_returns,
     make_dimension_scaling_figures,
     run_brown_dimension_scaling,
+    run_brown_dimension_factor_counts,
+    plot_dimension_factor_count_scaling,
     run_empirical_dimension_scaling,
     save_additional_mode_tables,
     save_json,
     sha256_file,
+    run_pr_localization,
+    plot_pr_localization,
+    write_table,
+    brown_harding_pc_fixed_q,
 )
 
 
@@ -78,6 +88,11 @@ def main() -> None:
     parser.add_argument("--project-dir", default=".")
     parser.add_argument("--price-file", default=None)
     parser.add_argument("--skip-figures", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ablations-only", action="store_true",
+                       help="Compute both synthetic ablation experiments from scratch.")
+    modes.add_argument("--brown-factor-count-only", action="store_true",
+                       help="Recompute the Brown Figure 3 PNG only.")
     parser.add_argument("--dimension-mc-reps", type=int, default=DIMENSION_MC_REPS)
     parser.add_argument("--dimension-max-windows", type=int, default=DIMENSION_MAX_WINDOWS)
     parser.add_argument("--no-standardize", action="store_true")
@@ -91,15 +106,45 @@ def main() -> None:
     data_dir = project_dir / "data"
     price_file = Path(args.price_file).resolve() if args.price_file else data_dir / "sp500_2022.pkl"
 
-    out_dirs = ensure_dirs(project_dir / f"outputs_{args.run_id}")
+    window_cfg = replace(WINDOW, standardize=not args.no_standardize)
+    output_root = project_dir / f"outputs_{args.run_id}"
+    if not args.brown_factor_count_only:
+        reps, summary, methods = run_pr_localization(window_cfg, BROWN.seed, args.dimension_mc_reps)
+        table_dir = output_root / "tables/pr_localization"
+        write_table(reps, table_dir / "replications.csv")
+        write_table(summary, table_dir / "summary.csv")
+        write_table(methods, table_dir / "factor_count_summary_long.csv")
+        if not args.skip_figures:
+            plot_pr_localization(summary, methods, output_root / "figures/pr_localization")
+        save_json({"window_config": asdict(window_cfg), "base_seed": BROWN.seed,
+                   "mc_reps": args.dimension_mc_reps}, output_root / "logs/pr_localization_metadata.json")
+        print(f"Saved PR localization results in {table_dir}")
+
+    onatski_table, tw_table = load_critical_tables(data_dir)
+    brown_pc_q = brown_harding_pc_fixed_q(window_cfg.q, BROWN.var_f, BROWN.var_b, BROWN.var_e)
+    if args.brown_factor_count_only or args.ablations_only:
+        pack = run_brown_dimension_factor_counts(
+            BROWN, window_cfg, onatski_table, tw_table, DIMENSION_P_GRID, args.dimension_mc_reps,
+        )
+        if args.ablations_only:
+            save_additional_mode_tables("brown", pack, output_root / "tables/dimension_scaling")
+            save_json({"brown_config": asdict(BROWN), "window_config": asdict(window_cfg),
+                       "dimension_p_grid": DIMENSION_P_GRID, "dimension_mc_reps": args.dimension_mc_reps,
+                       "brown_pc_q_reference": brown_pc_q}, output_root / "logs/ablations_metadata.json")
+        if not args.skip_figures:
+            plot_dimension_factor_count_scaling(
+                pack["dimension_factor_count_summary_long"],
+                output_root / "figures/dimension_scaling/brown_fig_dimension_factor_count_scaling",
+                true_r=BROWN.K, pc=brown_pc_q, png_only=args.brown_factor_count_only,
+            )
+        return
+
+    out_dirs = ensure_dirs(output_root)
     table_dir = out_dirs["tables"] / "dimension_scaling"
     fig_dir = out_dirs["figures"] / "dimension_scaling"
     log_path = out_dirs["logs"] / "dimension_scaling_metadata.json"
     table_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
-
-    onatski_table, tw_table = load_critical_tables(data_dir)
-    window_cfg = WindowConfig(**{**asdict(WINDOW), "standardize": not args.no_standardize})
 
     empirical_returns = load_empirical_returns(
         price_file=price_file,
@@ -136,7 +181,6 @@ def main() -> None:
     save_additional_mode_tables("brown", brown_pack, table_dir)
     save_additional_mode_tables("empirical", empirical_pack, table_dir)
 
-    brown_pc_q = (window_cfg.q ** 0.5) * BROWN.var_e / (BROWN.var_f * BROWN.var_b)
     brown_pc_fixed_n = (BROWN.var_e / (BROWN.var_f * BROWN.var_b)) ** 2 / DIMENSION_N_FIXED_SPECTRAL
     print(f"Brown p_c fixed-q reference: {brown_pc_q:.3f}")
     print(f"Brown p_c fixed-n spectral reference: {brown_pc_fixed_n:.3f}")

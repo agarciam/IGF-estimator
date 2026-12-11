@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -435,6 +435,11 @@ def sequential_factor_count_global(
     S = corr_from_data(X, standardize=standardize)
     eigvals, eigvecs = eigendecomp_desc(S)
 
+    return _sequential_from_spectrum(eigvals, eigvecs, gamma, k_max, stop_tol, pr_fraction_min)
+
+
+def _sequential_from_spectrum(eigvals, eigvecs, gamma, k_max, stop_tol, pr_fraction_min):
+    p = len(eigvals)
     history = []
     r_hat = 0
     for k in range(1, min(k_max, p) + 1):
@@ -1018,11 +1023,41 @@ def brown_cov_eigendecomp_from_returns(
     S = (X @ X.T) / X.shape[1]
     return eigendecomp_desc(S)
 
+IGF_METHODS = {
+    "global_auto": "IGF",
+    "mp_iterative_no_pr": "Iterative MP without PR",
+    "mp_fixed_pr": "Fixed MP with PR",
+}
+BROWN_COUNT_METHODS = ("mp_edge", "tw_1pct", "onatski_1pct", *IGF_METHODS)
+
+
+def _dimension_igf_counts(X, cfg: WindowConfig, include_ablations: bool, standardize: bool):
+    p, n = X.shape
+    vals, vecs = eigendecomp_desc(corr_from_data(X, standardize=standardize))
+    count, history = _sequential_from_spectrum(
+        vals, vecs, p / n, cfg.k_max, cfg.stop_tol, cfg.pr_fraction_min,
+    )
+    counts = {"global_auto": float(count)}
+    if include_ablations:
+        spectral_count = int(history["spectral_detect"].sum()) if len(history) else 0
+        # The fixed-edge path may visit modes beyond the iterative stopping rank.
+        fixed_count = 0
+        if len(history):
+            edge = history["lambda_plus"].iat[0] * (1.0 + cfg.stop_tol)
+            for k in range(min(cfg.k_max, p)):
+                if vals[k] <= edge:
+                    break
+                fixed_count += int(participation_ratio(vecs[:, k]) / p >= cfg.pr_fraction_min)
+        counts.update(mp_iterative_no_pr=float(spectral_count), mp_fixed_pr=float(fixed_count))
+    return counts, history
+
+
 def _dimension_one_detection(
     Wraw: pd.DataFrame,
     cfg: WindowConfig,
     onatski_table: Optional[pd.DataFrame],
     tw_table: Optional[np.ndarray],
+    include_ablations: bool = False,
 ) -> Dict[str, float]:
     W, S = prepare_window_matrix(Wraw, standardize=cfg.standardize)
     n_obs, p = W.shape
@@ -1033,15 +1068,9 @@ def _dimension_one_detection(
     sigma2_for_tests = 1.0 if cfg.standardize else sigma2_bulk
 
     R_stats = [onatski_statistic(W, k0=j, k1=max(7, cfg.onatski_kmax - 1)) for j in range(cfg.onatski_kmax)]
-    r_global, _hist = sequential_factor_count_global(
-        W.values.T if isinstance(W, pd.DataFrame) else np.asarray(W, dtype=float).T,
-        k_max=cfg.k_max,
-        stop_tol=cfg.stop_tol,
-        pr_fraction_min=cfg.pr_fraction_min,
-        standardize=False,
-    )
-
+    counts, _ = _dimension_igf_counts(np.asarray(W).T, cfg, include_ablations, standardize=False)
     return {
+        **counts,
         "p": int(p),
         "n": int(n_obs),
         "gamma": float(gamma),
@@ -1052,7 +1081,6 @@ def _dimension_one_detection(
         "mp_edge": float(clipping_upper_count_scaled(S, n_obs, sigma2=sigma2_for_tests)),
         "tw_1pct": float(test_tw_scaled(eigvals_asc, n_obs, tw_table, alpha=0.01, sigma2=sigma2_for_tests)),
         "onatski_1pct": float(test_onatski(onatski_table, R_stats, level=1)),
-        "global_auto": float(r_global),
     }
 
 
@@ -1080,6 +1108,37 @@ def _summarize_dimension_replications(rows: List[Dict[str, float]], methods: Seq
             })
     return pd.DataFrame(out_rows)
 
+
+
+def _brown_fixed_q_config(brown_cfg, q, p, rep):
+    return replace(brown_cfg, p=p, n=int(round(p / q)),
+                   seed=make_replication_seed(brown_cfg.seed, p, rep, offset=2_000_000))
+
+
+def run_brown_dimension_factor_counts(
+    brown_cfg: BrownConfig,
+    cfg: WindowConfig,
+    onatski_table: Optional[pd.DataFrame],
+    tw_table: Optional[np.ndarray],
+    p_grid: Sequence[int],
+    mc_reps: int = 100,
+) -> Dict[str, pd.DataFrame]:
+    """Compute fixed-q Figure 3 replication and summary tables from fresh samples."""
+    rows = []
+    for p in map(int, p_grid):
+        if p < max(5, brown_cfg.K + 2):
+            continue
+        for rep in range(int(mc_reps)):
+            rep_cfg = _brown_fixed_q_config(brown_cfg, cfg.q, p, rep)
+            returns = make_brown_returns(rep_cfg)
+            one = _dimension_one_detection(returns, cfg, onatski_table, tw_table, include_ablations=True)
+            one["rep"] = rep
+            rows.append(one)
+        print(f"[brown factor counts] p={p}, MC={mc_reps}", flush=True)
+    return {
+        "dimension_factor_count_replications": pd.DataFrame(rows),
+        "dimension_factor_count_summary_long": _summarize_dimension_replications(rows, BROWN_COUNT_METHODS),
+    }
 
 
 def run_brown_dimension_scaling(
@@ -1142,16 +1201,7 @@ def run_brown_dimension_scaling(
             eig_store.append(eigvals_spectral[:n_eigs_to_save])
 
             # Figures brown_fig_dimension_pr_scaling and factor-count scaling: fixed q.
-            q_cfg = BrownConfig(
-                p=p,
-                n=n_q,
-                K=brown_cfg.K,
-                b=brown_cfg.b,
-                var_b=brown_cfg.var_b,
-                var_f=brown_cfg.var_f,
-                var_e=brown_cfg.var_e,
-                seed=make_replication_seed(brown_cfg.seed, p, rep, offset=2_000_000),
-            )
+            q_cfg = _brown_fixed_q_config(brown_cfg, cfg.q, p, rep)
             R_q = make_brown_returns(q_cfg)
             _eigvals_q, eigvecs_q = brown_cov_eigendecomp_from_returns(R_q, demean=False)
             pr = participation_ratio_over_p_all(eigvecs_q)
@@ -1162,7 +1212,7 @@ def run_brown_dimension_scaling(
             if p > brown_cfg.K:
                 pr_bulk_all.extend(pr[brown_cfg.K:].tolist())
 
-            one = _dimension_one_detection(R_q, cfg, onatski_table, tw_table)
+            one = _dimension_one_detection(R_q, cfg, onatski_table, tw_table, include_ablations=True)
             one["rep"] = int(rep)
             count_rows.append(one)
 
@@ -1269,7 +1319,7 @@ def run_brown_dimension_scaling(
 
     count_summary = _summarize_dimension_replications(
         count_rows,
-        ["mp_edge", "tw_1pct", "onatski_1pct", "global_auto"],
+        BROWN_COUNT_METHODS,
     )
     return {
         "dimension_spectral_scaling": pd.DataFrame(spectral_rows),
@@ -1621,6 +1671,7 @@ def plot_dimension_factor_count_scaling(
     true_r: Optional[int] = None,
     pc: Optional[float] = None,
     title: Optional[str] = None,
+    png_only: bool = False,
 ) -> None:
     if summary_long.empty:
         return
@@ -1631,6 +1682,8 @@ def plot_dimension_factor_count_scaling(
         ("tw_1pct", "Tracy-Widom 1%", 1.3),
         ("onatski_1pct", "Onatski 1%", 1.3),
         ("global_auto", "IGF", 1.3),
+        ("mp_iterative_no_pr", "Iterative MP without PR", 1.3),
+        ("mp_fixed_pr", "Fixed MP with PR", 1.3),
     ]
     for method, label, lw in specs:
         sub = summary_long[summary_long["method"] == method].sort_values("p")
@@ -1638,7 +1691,8 @@ def plot_dimension_factor_count_scaling(
             continue
         x = sub["p"].to_numpy(dtype=float)
         ax.fill_between(x, sub["ci95_lo"].to_numpy(dtype=float), sub["ci95_hi"].to_numpy(dtype=float), alpha=0.12)
-        ax.plot(x, sub["mean"].to_numpy(dtype=float), markevery=max(1, len(x)//10), markersize=4, linewidth=lw, label=label)
+        ax.plot(x, sub["mean"].to_numpy(dtype=float), markevery=max(1, len(x)//10), markersize=4, linewidth=lw, label=label,
+                linestyle={"mp_iterative_no_pr": "--", "mp_fixed_pr": ":"}.get(method, "-"))
     if true_r is not None:
         ax.axhline(float(true_r), linestyle="--", linewidth=1.1, color="black", label=f"True r={true_r}")
     if pc is not None and np.isfinite(pc):
@@ -1648,7 +1702,13 @@ def plot_dimension_factor_count_scaling(
 
     ax.set_xlim(summary_long["p"].min(), summary_long["p"].max())
     ax.legend(loc="upper left", frameon=True, fontsize=8)
-    savefig_dual(fig, out_path_no_ext)
+    if png_only:
+        out = Path(out_path_no_ext).with_suffix(".png")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        savefig_dual(fig, out_path_no_ext)
 
 
 
@@ -1952,3 +2012,107 @@ def make_dimension_scaling_figures(
             pc=None,
             n_components=5,
         )
+
+
+def run_pr_localization(cfg: WindowConfig, seed: int, mc_reps: int, p: int = 400):
+    """Paired one-factor correlation models with matched population top eigenvalues."""
+    n = int(round(p / cfg.q))
+    q = p / n
+    scenarios = [("noise", 0, 0.0)]
+    for multiple in (0.75, 1.0, 1.25, 2.0, 4.0):
+        scenarios.extend([("extended", p, multiple), ("localized", p // 10, multiple)])
+    rows = []
+    for rep in range(mc_reps):
+        rep_seed = make_replication_seed(seed, p, rep, offset=3_000_000)
+        rng = np.random.default_rng(rep_seed)
+        noise = rng.standard_normal((p, n))
+        factor = rng.standard_normal(n)
+        for scenario, support, multiple in scenarios:
+            excess = multiple * np.sqrt(q)
+            X = noise.copy()
+            if support:
+                rho = excess / (support - 1)
+                if not 0 <= rho < 1:
+                    raise ValueError("Spike strength is incompatible with its support.")
+                X[:support] = np.sqrt(1 - rho) * noise[:support] + np.sqrt(rho) * factor
+            counts, history = _dimension_igf_counts(
+                X, cfg, include_ablations=True, standardize=cfg.standardize,
+            )
+            lead = history.iloc[0]
+            rows.append({
+                "rep": rep, "seed": rep_seed, "p": p, "n": n, "q": q,
+                "tau": cfg.pr_fraction_min, "scenario": scenario, "support": support,
+                "strength_multiple": multiple, "population_lambda1": 1 + excess,
+                "population_spike_pr_over_p": support / p if support else np.nan,
+                "sample_lambda1": lead.eigenvalue, "initial_edge": lead.lambda_plus,
+                "lead_pr_over_p": lead.pr_over_p, "lead_mp": int(lead.spectral_detect),
+                "lead_joint": int(lead.detect), **counts,
+            })
+    reps = pd.DataFrame(rows)
+    groups = ["scenario", "strength_multiple", "population_lambda1"]
+    summary = reps.groupby(groups, as_index=False).agg(
+        replications=("rep", "size"), lead_candidates=("lead_mp", "sum"),
+        lead_retained=("lead_joint", "sum"), candidates=("mp_iterative_no_pr", "sum"),
+        retained=("global_auto", "sum"), reps_any_joint=("global_auto", lambda x: (x > 0).sum()),
+    )
+    summary["lead_mp_rate"] = summary.lead_candidates / summary.replications
+    summary["lead_joint_rate"] = summary.lead_retained / summary.replications
+    summary["lead_retention"] = summary.lead_retained / summary.lead_candidates.replace(0, np.nan)
+    summary["candidate_retention"] = summary.retained / summary.candidates.replace(0, np.nan)
+    summary["any_joint_rate"] = summary.reps_any_joint / summary.replications
+    method_rows = []
+    for keys, group in reps.groupby(groups):
+        for method in IGF_METHODS:
+            stats = summarize_values(group[method])
+            method_rows.append({
+                **dict(zip(groups, keys)), "method": method, "replications": len(group),
+                "mean": stats["mean"], "ci95_lo": stats["ci95_lo"], "ci95_hi": stats["ci95_hi"],
+                "any_detection_rate": (group[method] > 0).mean(),
+            })
+    return reps, summary, pd.DataFrame(method_rows)
+
+
+def plot_pr_localization(summary: pd.DataFrame, methods: pd.DataFrame, fig_dir: Path):
+    set_publication_style()
+    fig, axes = plt.subplots(1, 2, figsize=(9, 3.6), sharey=True)
+    for ax, column, label in zip(
+        axes, ("lead_mp_rate", "lead_retention"),
+        ("Leading mode passes MP", "Leading mode passes PR given MP"),
+    ):
+        for scenario in ("extended", "localized"):
+            g = summary[summary.scenario == scenario].sort_values("strength_multiple")
+            ax.plot(g.strength_multiple, g[column], marker="o", label=scenario.capitalize())
+        null = summary.loc[summary.scenario == "noise", column].iloc[0]
+        if pd.notna(null):
+            ax.axhline(null, color="0.45", ls=":", label="Noise control")
+        ax.axvline(1, color="0.65", ls="--", lw=1)
+        ax.set(xlabel=r"Population spike excess / $\sqrt{p/n}$", title=label, ylim=(-0.03, 1.03))
+        ax.legend(fontsize=8)
+    axes[0].set_ylabel("Monte Carlo fraction")
+    fig.tight_layout()
+    savefig_dual(fig, fig_dir / "pr_retention")
+
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.8), sharey=True)
+    for ax, scenario in zip(axes, ("extended", "localized", "noise")):
+        for method, label in IGF_METHODS.items():
+            g = methods[(methods.scenario == scenario) & (methods.method == method)]
+            g = g.sort_values("strength_multiple")
+            if scenario == "noise":
+                # One null estimate per method: separate the three intervals on the x-axis.
+                x = [list(IGF_METHODS).index(method)]
+                ax.errorbar(x, g["mean"], yerr=[g["mean"] - g.ci95_lo, g.ci95_hi - g["mean"]],
+                            fmt="o", capsize=3)
+            else:
+                x = g.strength_multiple.to_numpy(float)
+                ax.plot(x, g["mean"], marker="o", label=label)
+                ax.fill_between(x, g.ci95_lo.to_numpy(float), g.ci95_hi.to_numpy(float), alpha=0.12)
+        ax.set_title(scenario.capitalize())
+        if scenario == "noise":
+            ax.set_xticks(range(3), ["IGF", "Iter. MP\nno PR", "Fixed MP\nwith PR"])
+        else:
+            ax.axvline(1, color="0.65", ls="--", lw=1)
+            ax.set_xlabel(r"Population spike excess / $\sqrt{p/n}$")
+    axes[0].set_ylabel("Mean number selected")
+    axes[0].legend(fontsize=8)
+    fig.tight_layout()
+    savefig_dual(fig, fig_dir / "factor_count_ablations")
