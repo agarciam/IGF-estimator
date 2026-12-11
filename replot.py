@@ -4,17 +4,24 @@ from pathlib import Path
 
 import pandas as pd
 
-from function import (MODEL_CHOICES, SPIKE_CASES, selected_modes, load_mode_tables,
-                      load_additional_mode_tables, plot_window_model, plot_pr_sensitivity_overlay,
-                      make_dimension_scaling_figures, plot_spike_dimension)
+from function import (
+    SPIKE_CASES,
+    add_model_options,
+    global_count_target,
+    load_additional_mode_tables,
+    load_mode_tables,
+    plot_dimension_model,
+    plot_pr_sensitivity_overlay,
+    plot_window_model,
+    selected_modes,
+)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--section", choices=("all", "window_analysis", "dimension_scaling", "ablations"), default="all")
-    parser.add_argument("--model", choices=MODEL_CHOICES, default="all")
-    parser.add_argument("--spike-case", choices=("all", *SPIKE_CASES), default="all")
+    add_model_options(parser)
     parser.add_argument("--brown-true-r", type=int, default=4)
     parser.add_argument("--pr-threshold", type=float, default=0.30)
     args = parser.parse_args()
@@ -33,17 +40,15 @@ def main():
                 if not (tables / f"{mode}_counts.csv").exists():
                     continue
                 pack.update(load_mode_tables(mode, tables))
-                truth = args.brown_true_r if mode == "brown" else None if mode == "empirical" else int(mode == "extended")
+                truth = global_count_target(mode, args.brown_true_r)
                 plot_window_model(mode, pack, fig, truth, args.pr_threshold)
                 sensitivity[mode] = pack["global_summary"]
             elif not pack:
                 continue
-            elif mode in SPIKE_CASES:
-                pack["calibration"] = pd.read_csv(tables / f"{mode}_calibration.csv")
-                plot_spike_dimension(mode, pack, fig)
             else:
-                make_dimension_scaling_figures(pack if mode == "brown" else {}, pack if mode == "empirical" else {},
-                                              fig, args.brown_true_r)
+                if mode in SPIKE_CASES:
+                    pack["calibration"] = pd.read_csv(tables / f"{mode}_calibration.csv")
+                plot_dimension_model(mode, pack, fig, args.brown_true_r)
             rendered.append((section, mode))
         if {"brown", "empirical"} <= sensitivity.keys():
             plot_pr_sensitivity_overlay(sensitivity["brown"], sensitivity["empirical"],

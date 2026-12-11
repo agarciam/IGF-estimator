@@ -22,50 +22,37 @@ from pathlib import Path
 import pandas as pd
 
 from function import (
-    BrownConfig,
+    BROWN,
+    END_DATE,
+    MISSING_RATIO_PCT,
+    PR_GRID,
+    SPIKE_CASES,
+    START_DATE,
+    WINDOW,
     WindowConfig,
+    add_simulation_options,
+    calibration_table,
+    critical_table_hashes,
     ensure_dirs,
+    global_count_target,
     load_critical_tables,
     load_empirical_returns,
     make_brown_returns,
-    make_spike_returns, plot_window_model, plot_pr_sensitivity_overlay,
-    selected_modes, MODEL_CHOICES, SPIKE_CASES, PR_GRID, calibration_table, write_table, critical_value_path,
+    make_spike_returns,
+    plot_pr_sensitivity_overlay,
+    plot_window_model,
+    price_file_path,
     run_detection_pipeline,
     run_pr_sensitivity,
     run_window_pr_profiles,
     save_additional_mode_tables,
     save_json,
     save_mode_tables,
+    selected_modes,
     sha256_file,
+    write_table,
 )
 
-
-START_DATE = "2005-01-03"
-END_DATE = "2022-12-30"
-MISSING_RATIO_PCT = 5.0
-
-BROWN = BrownConfig(
-    p=417,
-    n=4530,
-    K=4,
-    b=1.0,
-    var_b=0.08,
-    var_f=0.000158,
-    var_e=0.0045,
-    seed=123,
-)
-
-WINDOW = WindowConfig(
-    q=0.5,
-    m=185,
-    delta=20,
-    p_i=None,
-    k_max=15,
-    onatski_kmax=8,
-    pr_fraction_min=0.30,
-    stop_tol=0.00,
-    standardize=True,
-)
 
 def run_window_mode(
     mode: str,
@@ -107,13 +94,7 @@ def run_window_mode(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run-id", default="baseline")
-    parser.add_argument("--project-dir", default=".")
-    parser.add_argument("--price-file", default=None)
-    parser.add_argument("--skip-figures", action="store_true")
-    parser.add_argument("--no-standardize", action="store_true")
-    parser.add_argument("--model", choices=MODEL_CHOICES, default="all")
-    parser.add_argument("--spike-case", choices=("all", *SPIKE_CASES), default="all")
+    add_simulation_options(parser)
     parser.add_argument("--max-windows", type=int, default=WINDOW.m)
     args = parser.parse_args()
     if args.max_windows < 1:
@@ -122,7 +103,7 @@ def main() -> None:
     start = time.time()
     project_dir = Path(args.project_dir).resolve()
     data_dir = project_dir / "data"
-    price_file = Path(args.price_file).resolve() if args.price_file else data_dir / "sp500_2022.pkl"
+    price_file = price_file_path(project_dir, args.price_file)
 
     out_dirs = ensure_dirs(project_dir / f"outputs_{args.run_id}")
     table_dir = out_dirs["tables"] / "window_analysis"
@@ -141,19 +122,18 @@ def main() -> None:
             "window_config": asdict(window_cfg), "pr_grid": PR_GRID, "start_date": START_DATE,
             "end_date": END_DATE, "missing_ratio_pct": MISSING_RATIO_PCT,
             "tables_dir": str(table_dir), "figures_dir": str(fig_dir)}
-    for filename in ("tabla_onatski.csv", "tabla_tracy_widom.csv"):
-        meta[filename] = sha256_file(critical_value_path(data_dir, filename))
+    meta.update(critical_table_hashes(data_dir))
     for mode in modes:
         if mode == "brown":
             index = empirical.index if empirical is not None and len(empirical) >= BROWN.n else None
             cols = empirical.columns if empirical is not None and empirical.shape[1] >= BROWN.p else None
             returns = make_brown_returns(BROWN, index, cols)
-            truth = BROWN.K
         elif mode == "empirical":
-            returns, truth = empirical, None
+            returns = empirical
             meta.update(price_file=str(price_file), sha256_price_file=sha256_file(price_file))
         else:
-            returns, truth = make_spike_returns(BROWN, mode), int(mode == "extended")
+            returns = make_spike_returns(BROWN, mode)
+        truth = global_count_target(mode, BROWN.K)
         pack = run_window_mode(mode, returns, truth, onatski_table, tw_table, window_cfg)
         save_mode_tables(mode, pack, table_dir)
         save_additional_mode_tables(mode, pack, table_dir)

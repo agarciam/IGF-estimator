@@ -27,53 +27,34 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from function import (
-    BrownConfig,
-    WindowConfig,
+    BROWN,
+    END_DATE,
+    MISSING_RATIO_PCT,
+    SPIKE_CASES,
+    START_DATE,
+    WINDOW,
+    add_simulation_options,
+    brown_harding_pc_fixed_q,
+    calibration_table,
+    critical_table_hashes,
     ensure_dirs,
+    global_count_target,
     load_critical_tables,
     load_empirical_returns,
-    make_dimension_scaling_figures,
-    run_brown_dimension_scaling,
-    run_brown_dimension_factor_counts,
+    paired_ablation_summary,
     plot_dimension_factor_count_scaling,
+    plot_dimension_model,
+    price_file_path,
+    run_brown_dimension_factor_counts,
+    run_brown_dimension_scaling,
     run_empirical_dimension_scaling,
     save_additional_mode_tables,
     save_json,
+    selected_modes,
     sha256_file,
-    paired_ablation_summary, selected_modes, MODEL_CHOICES, SPIKE_CASES, plot_spike_dimension, calibration_table, critical_value_path,
     write_table,
-    brown_harding_pc_fixed_q,
 )
 
-
-START_DATE = "2005-01-03"
-END_DATE = "2022-12-30"
-MISSING_RATIO_PCT = 5.0
-
-BROWN = BrownConfig(
-    p=417,
-    n=4530,
-    K=4,
-    b=1.0,
-    var_b=0.08,
-    var_f=0.000158,
-    var_e=0.0045,
-    seed=123,
-)
-
-DIMENSION_Q_FIXED = 0.5
-
-WINDOW = WindowConfig(
-    q=DIMENSION_Q_FIXED,
-    m=185,
-    delta=20,
-    p_i=None,
-    k_max=15,
-    onatski_kmax=8,
-    pr_fraction_min=0.30,
-    stop_tol=0.00,
-    standardize=True,
-)
 
 DIMENSION_P_GRID = list(range(200, 801, 10))
 DIMENSION_MC_REPS = 100
@@ -83,12 +64,7 @@ DIMENSION_MAX_WINDOWS = 60
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run-id", default="baseline")
-    parser.add_argument("--project-dir", default=".")
-    parser.add_argument("--price-file", default=None)
-    parser.add_argument("--skip-figures", action="store_true")
-    parser.add_argument("--model", choices=MODEL_CHOICES, default="all")
-    parser.add_argument("--spike-case", choices=("all", *SPIKE_CASES), default="all")
+    add_simulation_options(parser)
     parser.add_argument("--p-grid", type=int, nargs="+", default=DIMENSION_P_GRID)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ablations-only", action="store_true",
@@ -97,7 +73,6 @@ def main() -> None:
                        help="Recompute the Brown Figure 3 PNG only.")
     parser.add_argument("--dimension-mc-reps", type=int, default=DIMENSION_MC_REPS)
     parser.add_argument("--dimension-max-windows", type=int, default=DIMENSION_MAX_WINDOWS)
-    parser.add_argument("--no-standardize", action="store_true")
     args = parser.parse_args()
 
     if args.dimension_mc_reps < 1 or min(args.p_grid) < 20 or len(set(args.p_grid)) != len(args.p_grid):
@@ -113,7 +88,7 @@ def main() -> None:
     root = project / f"outputs_{args.run_id}"
     dirs = ensure_dirs(root)
     data = project / "data"
-    prices = Path(args.price_file).resolve() if args.price_file else data / "sp500_2022.pkl"
+    prices = price_file_path(project, args.price_file)
     tables = dirs["tables"] / "dimension_scaling"
     figures = dirs["figures"] / "dimension_scaling"
     cfg = replace(WINDOW, standardize=not args.no_standardize)
@@ -124,8 +99,7 @@ def main() -> None:
             "brown_pc_q_reference": brown_harding_pc_fixed_q(cfg.q, BROWN.var_f, BROWN.var_b, BROWN.var_e),
             "models": modes, "dimension_q_fixed": cfg.q, "start_date": START_DATE, "end_date": END_DATE,
             "missing_ratio_pct": MISSING_RATIO_PCT, "tables_dir": str(tables), "figures_dir": str(figures)}
-    for filename in ("tabla_onatski.csv", "tabla_tracy_widom.csv"):
-        meta[filename] = sha256_file(critical_value_path(data, filename))
+    meta.update(critical_table_hashes(data))
     start = time.time()
     for mode in modes:
         if mode == "empirical":
@@ -144,17 +118,14 @@ def main() -> None:
             return
         save_additional_mode_tables(mode, pack, tables)
         if mode != "empirical":
-            target = BROWN.K if mode == "brown" else int(mode == "extended")
+            target = global_count_target(mode, BROWN.K)
             paired = paired_ablation_summary(pack["dimension_factor_count_replications"], target)
             write_table(paired, tables / f"{mode}_paired_ablations.csv")
         if mode in SPIKE_CASES:
             pack["calibration"] = calibration_table(pack["dimension_factor_count_replications"], "p")
             write_table(pack["calibration"], tables / f"{mode}_calibration.csv")
-            if not args.skip_figures:
-                plot_spike_dimension(mode, pack, figures)
-        elif not args.skip_figures:
-            make_dimension_scaling_figures(pack if mode == "brown" else {}, pack if mode == "empirical" else {},
-                                          figures, BROWN.K, meta["brown_pc_q_reference"])
+        if not args.skip_figures:
+            plot_dimension_model(mode, pack, figures, BROWN.K, meta["brown_pc_q_reference"])
     meta["elapsed_seconds"] = time.time() - start
     save_json(meta, dirs["logs"] / "dimension_scaling_metadata.json")
 

@@ -2,6 +2,11 @@
 
 Run from the directory containing the scripts with Python, NumPy, pandas and Matplotlib. Both simulation entry points start from raw inputs or fresh random draws. Tables and figures are written to `outputs_<run-id>/{tables,figures}/<section>/`. Reusing a run ID overwrites matching artifacts. Use different IDs for previews and manuscript runs.
 
+## Code layout
+
+- `function.py` defines the shared configurations, detectors, table schemas and plotting functions. The two simulation scripts use the same Brown and window defaults. Classical tests reuse each sample’s split spectrum across Onatski ranks. The MP median is cached by aspect ratio and integration grid size.
+- `main_dimension_scaling.py` and `main_windows.py` run the two experiments. The simulation scripts and `replot.py` share the figure routines.
+
 ## Quick local preview
 
 ```bash
