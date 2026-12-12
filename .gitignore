@@ -1,0 +1,29 @@
+# Virtual environments
+.venv/
+.venv_backup/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# IDE
+.spyproject/
+.vscode/
+.idea/
+
+# Backups
+/backup/
+/backup_*/
+
+# Experimental results
+/outputs/
+/outputs_*/
+
+# Compressed files
+*.zip
+
+# Operating system
+.DS_Store
+/data/

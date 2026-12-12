@@ -16,7 +16,8 @@ def parser(description):
 
 
 def configuration(args):
-    cfg = replace(WINDOW, standardize=WINDOW.standardize and not args.no_standardize,
+    cfg = replace(WINDOW, pr_fraction_min=getattr(args, "tau", WINDOW.pr_fraction_min),
+                  standardize=WINDOW.standardize and not args.no_standardize,
                   m=getattr(args, "max_windows", WINDOW.m))
     grid = sorted(set((*TAU_GRID, cfg.pr_fraction_min)))
     if not all(0 <= t <= 1 for t in grid):

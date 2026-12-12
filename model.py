@@ -3,7 +3,7 @@
 """
 Minimal reproducible utilities for the Brown/empirical RMT factor-count experiment.
 
-The code intentionally keeps the same core logic as the working notebooks/scripts:
+The analysis combines
 column standardization, rolling windows, MP upper-edge count, Tracy-Widom count,
 Onatski gap-ratio count, and the Global-auto sequential count.
 """
@@ -129,7 +129,7 @@ def imputation(
     ratio: float = 5.0,
     max_price_filter: Optional[float] = 50000.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Clean prices and compute log returns using the original missing-ratio rule."""
+    """Clean prices and compute log returns using the missing-ratio rule."""
     if isinstance(close, pd.Series):
         close = close.to_frame(name=close.name or "price")
     if not isinstance(close, pd.DataFrame):
@@ -448,7 +448,8 @@ def detect(returns, cfg, onatski_table, tw_table, *, ablations=False):
     if ablations:
         edge = history.lambda_plus.iat[0] * (1 + cfg.stop_tol)
         fixed_k = int(np.sum(values[:cfg.k_max] > edge))
-        counts["mp_fixed_pr"] = sum(participation_ratio(v) / p >= cfg.pr_fraction_min
-                                    for v in vectors[:, :fixed_k].T)
+        fixed_pr = np.array([participation_ratio(v) / p for v in vectors[:, :fixed_k].T])
+        history.attrs["fixed_pr_over_p"] = fixed_pr
+        counts["mp_fixed_pr"] = int((fixed_pr >= cfg.pr_fraction_min).sum())
         counts["mp_iterative_no_pr"] = int(history.spectral_detect.sum())
     return counts, history, vectors

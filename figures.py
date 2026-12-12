@@ -85,14 +85,19 @@ def plot_pr_sensitivity_mean(global_summary: pd.DataFrame, out_path_no_ext: str 
     ax.plot(x, mean, marker="o", linewidth=1.8, label="IGF mean")
     ax.plot(x, median, marker="s", linewidth=1.3, label="IGF median")
     ax.fill_between(x, mean - std, mean + std, alpha=0.18)
+    if "mp_iterative_no_pr" in g and "mp_fixed_pr" in g:
+        ax.plot(x, g["mp_iterative_no_pr"], "--", color="C4", label="Iterative MP without PR (mean)")
+        ax.plot(x, g["mp_fixed_pr"], ":", color="C5", linewidth=2,
+                marker="o", markersize=10, markerfacecolor="none", label="Fixed MP with PR (mean)")
 
     if true_r is not None:
         ax.axhline(true_r, linestyle="dashed", color="black", linewidth=1.2, label=f"True r={true_r}")
 
     ax.set_xlabel(r"$\tau$")
     ax.set_ylabel("Number of factors")
-    ax.set_xticks(x)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.25, 0.20), frameon=True, fontsize=8, ncols=2)
+    if len(x) < 2 or np.diff(x).min() > 0.07 * np.ptp(x):
+        ax.set_xticks(x)
+    ax.legend(loc="best", frameon=True, fontsize=8, ncols=2)
     savefig_dual(fig, out_path_no_ext)
 
 
@@ -377,7 +382,8 @@ def mean_band(ax, data, field, label, style="-"):
 
 def plot_ablation(pack, out, target, pc):
     set_publication_style()
-    fig, (top, bottom) = plt.subplots(2, 1, sharex=True, figsize=(7, 6.4))
+    fig_a, top = plt.subplots(figsize=(6.8, 4.8))
+    fig_b, bottom = plt.subplots(figsize=(6.8, 4.8))
     counts = pack["dimension_factor_count_summary_long"]
     labels = {"mp_edge": "MP upper edge", "tw_1pct": "Tracy–Widom 1%",
               "onatski_1pct": "Onatski 1%", "global_auto": "IGF",
@@ -386,24 +392,27 @@ def plot_ablation(pack, out, target, pc):
         style = {"mp_iterative_no_pr": "--", "mp_fixed_pr": ":"}.get(method, "-")
         mean_band(top, counts[counts.method == method], "mean", label, style)
     top.axhline(target, color="black", ls="--", label=f"K = {target}")
-    top.set_ylabel("(a) Mean factor count")
+    top.set_ylabel("Number of factors")
     paired = pack["paired_ablations"]
     for method, label in [("mp_iterative_no_pr", "Enable PR at iterative edge"),
                           ("mp_fixed_pr", "Update edge with PR enabled")]:
         mean_band(bottom, paired[paired.comparator == method], "mean_error_reduction", label)
     bottom.axhline(0, color="black", lw=1)
-    bottom.set(ylabel="(b) Mean absolute error reduction", xlabel="Dimension $p$")
+    bottom.set_ylabel("Mean absolute error reduction")
     for ax in (top, bottom):
+        ax.set_xlabel("$p$")
         ax.axvline(pc, color="gray", ls=":", label=r"$p_c$")
         ax.legend(fontsize=8, ncols=2)
-    savefig_dual(fig, out)
+    savefig_dual(fig_a, f"{out}_a")
+    savefig_dual(fig_b, f"{out}_b")
 
 
 def plot_calibration(summary, out, target, reference_p, tau):
     set_publication_style()
     p = min(sorted(summary.p.unique()), key=lambda x: abs(x - reference_p))
     data = summary[summary.p == p].sort_values("tau")
-    fig, (left, right) = plt.subplots(1, 2, figsize=(8, 3.7))
+    fig_a, left = plt.subplots(figsize=(6.8, 4.2))
+    fig_b, right = plt.subplots(figsize=(6.8, 4.2))
     x = data.tau.to_numpy()
     left.plot(x, data.mae, marker="o")
     left.fill_between(x, data.ci95_lo.to_numpy(), data.ci95_hi.to_numpy(), alpha=0.16)
@@ -417,8 +426,9 @@ def plot_calibration(summary, out, target, reference_p, tau):
         ax.axvline(tau, color="gray", ls=":")
         ax.set_xlabel(r"$\tau$")
         ax.set_xticks(x)
-    fig.suptitle(f"Brown–Harding, p = {p}, R = {int(data.replications.iloc[0])}")
-    savefig_dual(fig, out)
+        ax.set_title(f"Brown–Harding, p = {p}, R = {int(data.replications.iloc[0])}")
+    savefig_dual(fig_a, f"{out}_a")
+    savefig_dual(fig_b, f"{out}_b")
 
 
 def dimension_figures(pack, fig, meta):
