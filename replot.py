@@ -1,60 +1,41 @@
-"""Render existing tables independently by section and model."""
+"""Rebuild figures from saved tables using the settings of the original run."""
 import argparse
+import json
 from pathlib import Path
-
 import pandas as pd
-
-from function import (
-    SPIKE_CASES,
-    add_model_options,
-    global_count_target,
-    load_additional_mode_tables,
-    load_mode_tables,
-    plot_dimension_model,
-    plot_pr_sensitivity_overlay,
-    plot_window_model,
-    selected_modes,
-)
+from figures import dimension_figures, window_figures
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--section", choices=("all", "window_analysis", "dimension_scaling", "ablations"), default="all")
-    add_model_options(parser)
-    parser.add_argument("--brown-true-r", type=int, default=4)
-    parser.add_argument("--pr-threshold", type=float, default=0.30)
-    args = parser.parse_args()
-    sections = ("window_analysis", "dimension_scaling") if args.section == "all" else (
-        "dimension_scaling" if args.section == "ablations" else args.section,)
-    rendered = []
-    for section in sections:
-        tables = args.output_dir / "tables" / section
-        fig = args.output_dir / "figures_replot" / section
-        sensitivity = {}
-        for mode in selected_modes(args.model, args.spike_case):
-            if args.section == "ablations" and mode == "empirical":
-                continue
-            pack = load_additional_mode_tables(mode, tables)
-            if section == "window_analysis":
-                if not (tables / f"{mode}_counts.csv").exists():
-                    continue
-                pack.update(load_mode_tables(mode, tables))
-                truth = global_count_target(mode, args.brown_true_r)
-                plot_window_model(mode, pack, fig, truth, args.pr_threshold)
-                sensitivity[mode] = pack["global_summary"]
-            elif not pack:
-                continue
-            else:
-                if mode in SPIKE_CASES:
-                    pack["calibration"] = pd.read_csv(tables / f"{mode}_calibration.csv")
-                plot_dimension_model(mode, pack, fig, args.brown_true_r)
-            rendered.append((section, mode))
-        if {"brown", "empirical"} <= sensitivity.keys():
-            plot_pr_sensitivity_overlay(sensitivity["brown"], sensitivity["empirical"],
-                                       fig / "brown_vs_empirical_fig_pr_sensitivity_overlay", args.brown_true_r)
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--output-dir", required=True, type=Path)
+    cli.add_argument("--section", choices=("all", "dimension_scaling", "window_analysis"), default="all")
+    cli.add_argument("--model", choices=("both", "all", "brown", "empirical"), default="both")
+    args = cli.parse_args()
+    root = args.output_dir
+    rendered = False
+    for section, mode in (("dimension_scaling", "brown"), ("window_analysis", "brown"),
+                          ("window_analysis", "empirical")):
+        if args.section not in ("all", section) or args.model not in ("all", "both", mode):
+            continue
+        log = root / "logs" / f"{section}_{mode}.json"
+        if not log.exists():
+            continue
+        meta = json.loads(log.read_text())
+        if section == "dimension_scaling":
+            keys = ("dimension_spectral_scaling", "dimension_pr_group_summary", "dimension_pr_bulk_quantiles",
+                    "dimension_factor_count_summary_long", "paired_ablations", "tau_summary")
+            render = dimension_figures
+        else:
+            keys = ["counts", "global_summary"]
+            if mode == "brown":
+                keys.append("window_pr_profile_summary")
+            render = window_figures
+        pack = {key: pd.read_csv(root / "tables" / section / f"{mode}_{key}.csv") for key in keys}
+        render(pack, root / "figures_replot" / section, meta)
+        rendered = True
     if not rendered:
-        parser.error("No saved tables for the selected section and model.")
+        cli.error("No completed run matches the selected section and model.")
 
 
 if __name__ == "__main__":

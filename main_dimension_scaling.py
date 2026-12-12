@@ -1,133 +1,45 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Brown/empirical p-dimension scaling analysis.
-
-Brown spectral scaling is evaluated at fixed n. Brown PR/IPR and factor-count
-scaling are evaluated at fixed q=p/n.
-
-Outputs are saved under:
-  outputs_<run-id>/tables/dimension_scaling/
-  outputs_<run-id>/figures/dimension_scaling/
-  outputs_<run-id>/logs/dimension_scaling_metadata.json
-
-Run:
-  python main_dimension_scaling.py --run-id baseline
-
-Run both synthetic ablation experiments from scratch:
-  python main_dimension_scaling.py --ablations-only --run-id ablations
-"""
-
-from __future__ import annotations
-
-import argparse
-import time
-
-from dataclasses import asdict, replace
-from pathlib import Path
-
-from function import (
-    BROWN,
-    END_DATE,
-    MISSING_RATIO_PCT,
-    SPIKE_CASES,
-    START_DATE,
-    WINDOW,
-    add_simulation_options,
-    brown_harding_pc_fixed_q,
-    calibration_table,
-    critical_table_hashes,
-    ensure_dirs,
-    global_count_target,
-    load_critical_tables,
-    load_empirical_returns,
-    paired_ablation_summary,
-    plot_dimension_factor_count_scaling,
-    plot_dimension_model,
-    price_file_path,
-    run_brown_dimension_factor_counts,
-    run_brown_dimension_scaling,
-    run_empirical_dimension_scaling,
-    save_additional_mode_tables,
-    save_json,
-    selected_modes,
-    sha256_file,
-    write_table,
-)
+"""Figures 1–3 and threshold calibration in Brown–Harding replications."""
+import numpy as np
+from dimension import run_brown_dimension_scaling
+from experiment import configuration, parser, save_result
+from figures import dimension_figures
+from model import load_critical_tables
+from settings import MC_REPS, P_GRID, N_SPECTRAL, CALIBRATION_P, BROWN
 
 
-DIMENSION_P_GRID = list(range(200, 801, 10))
-DIMENSION_MC_REPS = 100
-DIMENSION_N_FIXED_SPECTRAL = 400
-DIMENSION_MAX_WINDOWS = 60
+def summarize_calibration(raw):
+    grouped = raw.groupby(["p", "tau"])
+    result = grouped.abs_error.agg(mae="mean", sd="std", replications="count")
+    radius = 1.96 * result.sd / np.sqrt(result.replications)
+    result["ci95_lo"] = result.mae - radius
+    result["ci95_hi"] = result.mae + radius
+    for group in ("leading", "weak_ranks", "later_ranks"):
+        total = grouped[group + "_candidates"].sum()
+        kept = grouped[group + "_retained"].sum()
+        result[group + "_candidates"] = total
+        result[group + "_retained"] = kept
+        result[group + "_retention"] = kept / total.where(total > 0)
+    return result.reset_index()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    add_simulation_options(parser)
-    parser.add_argument("--p-grid", type=int, nargs="+", default=DIMENSION_P_GRID)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--ablations-only", action="store_true",
-                       help="Compute both synthetic ablation experiments from scratch.")
-    modes.add_argument("--brown-factor-count-only", action="store_true",
-                       help="Recompute the Brown Figure 3 PNG only.")
-    parser.add_argument("--dimension-mc-reps", type=int, default=DIMENSION_MC_REPS)
-    parser.add_argument("--dimension-max-windows", type=int, default=DIMENSION_MAX_WINDOWS)
-    args = parser.parse_args()
-
+def main():
+    cli = parser(__doc__)
+    cli.add_argument("--dimension-mc-reps", "--mc-reps", type=int, default=MC_REPS)
+    cli.add_argument("--p-grid", type=int, nargs="+", default=P_GRID)
+    cli.add_argument("--calibration-p", type=int, default=CALIBRATION_P)
+    args = cli.parse_args()
     if args.dimension_mc_reps < 1 or min(args.p_grid) < 20 or len(set(args.p_grid)) != len(args.p_grid):
-        parser.error("Use at least one replication and distinct dimensions p >= 20.")
-    modes = selected_modes(args.model, args.spike_case)
-    if args.brown_factor_count_only:
-        modes = ("brown",)
-    if args.ablations_only:
-        modes = tuple(m for m in modes if m != "empirical")
-        if not modes:
-            parser.error("Ablations require a synthetic model.")
-    project = Path(args.project_dir).resolve()
-    root = project / f"outputs_{args.run_id}"
-    dirs = ensure_dirs(root)
-    data = project / "data"
-    prices = price_file_path(project, args.price_file)
-    tables = dirs["tables"] / "dimension_scaling"
-    figures = dirs["figures"] / "dimension_scaling"
-    cfg = replace(WINDOW, standardize=not args.no_standardize)
-    onatski, tw = load_critical_tables(data)
-    meta = {"section": "dimension_scaling", "window_config": asdict(cfg), "brown_config": asdict(BROWN),
-            "dimension_p_grid": args.p_grid, "dimension_mc_reps": args.dimension_mc_reps,
-            "dimension_n_fixed_spectral": DIMENSION_N_FIXED_SPECTRAL, "dimension_max_windows": args.dimension_max_windows,
-            "brown_pc_q_reference": brown_harding_pc_fixed_q(cfg.q, BROWN.var_f, BROWN.var_b, BROWN.var_e),
-            "models": modes, "dimension_q_fixed": cfg.q, "start_date": START_DATE, "end_date": END_DATE,
-            "missing_ratio_pct": MISSING_RATIO_PCT, "tables_dir": str(tables), "figures_dir": str(figures)}
-    meta.update(critical_table_hashes(data))
-    start = time.time()
-    for mode in modes:
-        if mode == "empirical":
-            returns = load_empirical_returns(prices, START_DATE, END_DATE, MISSING_RATIO_PCT)
-            pack = run_empirical_dimension_scaling(returns, cfg, onatski, tw, args.p_grid, args.dimension_max_windows)
-            meta.update(empirical_shape=list(returns.shape), price_file=str(prices), sha256_price_file=sha256_file(prices))
-        elif mode == "brown" and (args.brown_factor_count_only or args.ablations_only):
-            pack = run_brown_dimension_factor_counts(BROWN, cfg, onatski, tw, args.p_grid, args.dimension_mc_reps)
-        else:
-            pack = run_brown_dimension_scaling(BROWN, cfg, onatski, tw, args.p_grid, args.dimension_mc_reps,
-                                              DIMENSION_N_FIXED_SPECTRAL, spike_case=mode if mode in SPIKE_CASES else None)
-        if args.brown_factor_count_only:
-            if not args.skip_figures:
-                plot_dimension_factor_count_scaling(pack["dimension_factor_count_summary_long"],
-                    figures / "brown_fig_dimension_factor_count_scaling", BROWN.K, meta["brown_pc_q_reference"], png_only=True)
-            return
-        save_additional_mode_tables(mode, pack, tables)
-        if mode != "empirical":
-            target = global_count_target(mode, BROWN.K)
-            paired = paired_ablation_summary(pack["dimension_factor_count_replications"], target)
-            write_table(paired, tables / f"{mode}_paired_ablations.csv")
-        if mode in SPIKE_CASES:
-            pack["calibration"] = calibration_table(pack["dimension_factor_count_replications"], "p")
-            write_table(pack["calibration"], tables / f"{mode}_calibration.csv")
-        if not args.skip_figures:
-            plot_dimension_model(mode, pack, figures, BROWN.K, meta["brown_pc_q_reference"])
-    meta["elapsed_seconds"] = time.time() - start
-    save_json(meta, dirs["logs"] / "dimension_scaling_metadata.json")
+        cli.error("Use at least one replication and distinct dimensions p >= 20.")
+    cfg, grid, root, data, meta = configuration(args)
+    pack = run_brown_dimension_scaling(BROWN, cfg, *load_critical_tables(data),
+        sorted(args.p_grid), args.dimension_mc_reps, N_SPECTRAL, tau_grid=grid)
+    pack["tau_summary"] = summarize_calibration(pack["tau_replications"])
+    meta.update(p_grid=sorted(args.p_grid), mc_reps=args.dimension_mc_reps, n_spectral=N_SPECTRAL,
+                calibration_p=args.calibration_p)
+    section = "dimension_scaling"
+    save_result(pack, root, section, "brown", meta)
+    if not args.skip_figures:
+        dimension_figures(pack, root / "figures" / section, meta)
 
 
 if __name__ == "__main__":

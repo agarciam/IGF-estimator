@@ -1,51 +1,51 @@
-# IGF experiments
+# IGF · Brown–Harding y S&P 500
 
-Run from the directory containing the scripts with Python, NumPy, pandas and Matplotlib. Both simulation entry points start from raw inputs or fresh random draws. Tables and figures are written to `outputs_<run-id>/{tables,figures}/<section>/`. Reusing a run ID overwrites matching artifacts. Use different IDs for previews and manuscript runs.
+Reproducción de las figuras 1–8 y diagnósticos de ablación y calibración del umbral de participación. Requiere Python 3.10 o posterior con NumPy, pandas y Matplotlib. Las tablas críticas de Onatski y Tracy–Widom están incluidas. Los CSV del mismo nombre en el directorio de datos tienen prioridad. Para las ventanas empíricas se necesita la tabla original de precios de cierre (DataFrame pickle con fechas en el índice y empresas en las columnas), por defecto en `data/sp500_2022.pkl`.
 
-## Code layout
+## Ejecución
 
-- `function.py` defines the shared configurations, detectors, table schemas and plotting functions. The two simulation scripts use the same Brown and window defaults. Classical tests reuse each sample’s split spectrum across Onatski ranks. The MP median is cached by aspect ratio and integration grid size.
-- `main_dimension_scaling.py` and `main_windows.py` run the two experiments. The simulation scripts and `replot.py` share the figure routines.
-
-## Quick local preview
+Desde la carpeta de los scripts:
 
 ```bash
-python main_dimension_scaling.py --model spike --run-id quick --dimension-mc-reps 3 --p-grid 200 250 400
-python main_windows.py --model spike --run-id quick --max-windows 5
+python -m pip install numpy pandas matplotlib
+python main_dimension_scaling.py --run-id manuscrito
+python main_windows.py --run-id manuscrito --model both
+python replot.py --output-dir outputs_manuscrito
 ```
 
-Add `--spike-case extended` to either command for the extended factor alone. The other choices are `localized`, `noise`, and `all` (default). An integer replication count of 1 or more is accepted. A single draw has no estimable Monte Carlo standard error. Small runs are for inspecting files and plots. The window parameter controls overlapping windows in one synthetic trajectory, independently of the Monte Carlo replication count.
+Para ejecutar un solo caso, cambiar `--model both` por `--model brown` o `--model empirical`. Brown puede ejecutarse sin los precios. Usar `--price-file /ruta/a/precios.pkl` para indicar otra ubicación. En ambos scripts, `--project-dir` establece la carpeta que contiene los datos y donde se crean los resultados. Usar identificadores de corrida distintos para configuraciones distintas.
 
-## Manuscript runs
+## Ajustes desde Python
+
+Editar **settings.py**. `MC_REPS = 100` controla todas las dimensiones y las dos configuraciones de muestreo. Para aumentar la precisión, por ejemplo, cambiarlo a 500. `WINDOW_MODEL` selecciona el caso predeterminado de ventanas. `TAU_GRID` define el barrido, y `WINDOW.pr_fraction_min` fija el umbral de trabajo. El barrido incluye siempre ese umbral. `CALIBRATION_P = 417` elige el punto de la malla más cercano para la figura de calibración (420 en la malla original). Para representar exactamente 417, añadirlo a `P_GRID`.
+
+También se puede ejecutar una prueba breve sin modificar el script:
 
 ```bash
-python main_dimension_scaling.py --model all --run-id full
-python main_windows.py --model all --run-id full
+python main_dimension_scaling.py --mc-reps 3 --p-grid 250 420 --run-id prueba
+python main_windows.py --model brown --max-windows 2 --run-id prueba
 ```
 
-Both scripts accept `--model all|empirical|brown|spike`, `--project-dir`, `--price-file`, `--skip-figures`, and `--no-standardize`. The empirical analysis requires the project's raw `data/sp500_2022.pkl` or an explicit price file. Brown and spike can each run independently with only this package. In a combined run Brown uses the empirical calendar/column labels when available, as in the original. In standalone Brown runs dates are synthetic and the draws use the same seed. For the classical tests, existing files in `data/` take precedence over the two packaged critical-value tables in `critical_values/`. Keep the project's original tables for exact replication of its classical comparisons. The metadata records the table hashes used.
+## Correspondencia con el manuscrito
 
-The dimension runner also accepts `--ablations-only` for synthetic models (Brown factor counts and the integrated spike study), and the original `--brown-factor-count-only` for the Figure 3 PNG. To redraw results without simulation:
+| Figura | Diseño | Archivo PNG (también se genera PDF) |
+| --- | --- | --- |
+| 1a, 1b | Brown, primeros diez autovalores, n=400 fijo | brown_fig_dimension_spectral_scaling y brown_fig_dimension_spectral_scaling_log |
+| 2 | Brown, PR/p, q=1/2 fijo | brown_fig_dimension_pr_scaling |
+| 3a, 3b | Brown, conteo y reducción pareada del error | brown_fig_dimension_factor_count_scaling |
+| 4 | Brown, PR/p de los primeros cinco autovectores por ventana | brown_fig_window_pr_first_components |
+| 5 | Brown, media y mediana por umbral | brown_fig_pr_sensitivity_mean_median |
+| 6 | Brown, conteos por ventana | brown_fig_counts_comparison |
+| 7 | S&P 500, conteos por ventana | empirical_fig_counts_comparison |
+| 8 | S&P 500, media y mediana por umbral | empirical_fig_pr_sensitivity_mean_median |
+| Nueva | Brown, error y retención condicional frente al umbral | brown_fig_dimension_tau_calibration |
 
-```bash
-python replot.py --output-dir outputs_full --model spike --section dimension_scaling
-python replot.py --output-dir outputs_full --model all --section window_analysis
-```
+El escalamiento espectral y los perfiles PR de la figura 2 conservan el segundo momento sin centrar del código original. Los detectores operan por defecto sobre la matriz de correlación. Las ventanas conservan q=1/2, hasta 185 ventanas y un avance de 20 observaciones, con 834 observaciones por ventana cuando p=417. La dispersión sombreada en las figuras 5 y 8 corresponde a una desviación estándar entre ventanas solapadas.
 
-## Comparable designs
+## Lectura de los nuevos resultados
 
-- **Dimension scaling.** Default p = 200, 210, ..., 800 with 100 independent Monte Carlo replications for each synthetic design. As in Brown, the spectral figures use n = 400 and the uncentered second moment. The component PR profiles use that same second-moment convention with n = round(p/q), q = 0.5. Factor counts and calibration use the centered, sample-standardized detector matrix by default. PR profiles save the first ten components individually. Both synthetic models receive the same classical comparisons (MP upper edge, Tracy–Widom and Onatski) and IGF ablations.
-- **Windows.** Synthetic returns have 417 columns and 4,530 observations. Use up to 185 windows of length 834, advancing by 20 observations. Each scenario uses the Brown plotting conventions for count comparison, mean/median and boxplots across the seven PR thresholds, first-component profiles and heatmaps. Classical tests use the original 1%, 5%, and 10% levels. Window averages and dispersions describe overlapping windows; the independent dimension replications supply Monte Carlo uncertainty.
-- **Common random numbers.** Within a spike replication and sampling regime the extended, localized and noise cases share Gaussian errors and the signal cases share a factor innovation. Within any case all ablations use the same sample spectrum. Window sensitivity reuses the eigenvector histories because the spectral stopping rule is independent of the PR threshold.
+- **Fig. 3b.** Para cada dimensión y realización, el error es el valor absoluto de la diferencia entre el conteo y K=4. Se resta el error de IGF del error de la ablación en esa misma muestra. La comparación con MP iterativo sin PR mide activar PR. La comparación con MP fijo con PR mide actualizar el borde. El borde fijo usa la estimación inicial de ruido de IGF. Un valor positivo favorece a IGF. El CSV de ablaciones incluye la fracción de mejoras, deterioros y empates.
+- **Calibración.** El panel izquierdo muestra el error absoluto medio frente a tau. El derecho muestra la fracción de candidatos espectrales retenidos en tres grupos de rangos muestrales (1, 2–4, >4). N es el total de candidatos del grupo entre las réplicas para ese p. Si N=0, la fracción queda indefinida. Los grupos describen posiciones en el espectro muestral. La alineación con direcciones poblacionales requeriría medir solapamientos. Cada realización aporta el mismo historial espectral a todos los umbrales.
+- **Incertidumbre.** Las bandas Monte Carlo para medias son puntuales y aproximadas (media ± 1.96 errores estándar). En 3b se calcula el error estándar directamente sobre las diferencias pareadas. Con una réplica quedan indefinidas las bandas. La retención se presenta con su denominador.
 
-## Spike model and BBP reference
-
-The extended case is the primary new signal. The localized and pure-noise controls assess specificity. At dimension p, choose support s=p or s=round(0.1p). Set d(p)=p var_f var_b / var_e using the Brown parameters. For supported assets use independent standard Gaussian errors with coefficient sqrt(1-rho) and one shared standard Gaussian factor with coefficient sqrt(rho), where rho=d(p)/(s-1). Outside the support use standard noise. Both signal cases have unit population variances, the same leading eigenvalue 1+d(p), and population PR/p=s/p. The remaining eigenvalues are 1-rho on the s-1 block contrasts and 1 elsewhere. Thus the finite-dimensional bulk spectra differ. The noise control has identity covariance and no population spike direction.
-
-The dimension sweep changes spike strength as in the Brown weak-spike design. The unit-noise BBP benchmark d(p)=sqrt(p/n) gives p near 252 at fixed q and 317 at fixed n. These are reference lines, not exact finite-sample critical dimensions for the block spectra. The localized case has one latent factor and zero global factors at tau=0.30. Its count reference and error summaries use the latter target. Classical procedures count spectral signals regardless of their participation.
-
-## Reading the reviewer diagnostics
-
-1. **Contribution of each step.** In `tables/dimension_scaling/<mode>_paired_ablations.csv`, positive mean error reduction means full IGF is closer to the specified target. Comparisons against `mp_iterative_no_pr` isolate the participation filter. Comparisons against `mp_fixed_pr` isolate recalibration. The spike model additionally records `mp_fixed_no_pr` as the fourth cell of the two-by-two design. The fixed and iterative edges agree at rank one; their effect on counts can begin only at later ranks. Monte Carlo intervals for counts and paired differences are approximate 95% intervals for means.
-2. **What PR measures.** In each spike case, `<mode>_calibration.csv` reports the number of spectral candidates at rank one, the number also passing PR, the joint rate, and the conditional retention at each threshold from 0.10 to 0.40. The conditional rate is missing when there are no candidates. The dimension figure plots these rates by p. The window section reports the analogous descriptive rates across windows. The raw tables include leading PR/p and squared overlap with the known population direction (undefined under pure noise). Near BBP, overlap helps distinguish a retained eigenvector from recovery of the planted direction.
-3. **Interpretation of tau.** Compare retention of the extended mode with retention in both controls at the prespecified tau=0.30 and its neighboring values. When weak and noise modes both have PR/p tending to 1/3, the PR cutoff alone admits both asymptotically. The localized control asks whether participation can screen a spectrally selected, narrow factor. The noise control quantifies how frequently delocalized noise survives both filters. The sweep characterizes finite-sample tradeoffs; it does not select or validate a universal optimal threshold.
+Los scripts escriben CSV en `outputs_<run-id>/tables/{dimension_scaling,window_analysis}`, figuras en `figures/` y parámetros en `logs/`. Los CSV de calibración conservan el detalle por réplica y los resúmenes para cada combinación de dimensión y umbral. `--skip-figures` ejecuta el análisis y guarda las tablas. Para redibujar los resultados de esta versión, `replot.py` lee los CSV y los parámetros guardados y escribe en `figures_replot/`. Acepta `--section dimension_scaling|window_analysis|all` y `--model brown|empirical|both`.
