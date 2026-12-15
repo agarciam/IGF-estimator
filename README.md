@@ -1,15 +1,54 @@
 # Iterative Global Factor Detection (IGF)
 
-Run the Brown–Harding simulations and S&P 500 analysis from the repository root.
+Estimate the number of global factors in a matrix of returns. The Python package and the paper's experiments share the same estimator.
 
-## Setup
+## Install from GitHub
 
-Use Python 3.12 and Bash.
+Use Python 3.10 or later with Git installed. In your Python environment, run
 
 ```bash
+python -m pip install "git+https://github.com/agarciam/IGF-estimator.git"
+```
+
+For a reproducible installation, append `@<commit-sha>` to the URL, replacing the placeholder with the Git commit used in your analysis.
+
+## Estimate factors
+
+```python
+import numpy as np
+from igf import IGF
+
+rng = np.random.default_rng(42)
+factors = rng.normal(size=(600, 2))
+loadings = rng.choice([-1.0, 1.0], size=(2, 100))
+X = factors @ loadings + rng.normal(size=(600, 100))
+
+model = IGF(tau=0.30).fit(X)
+print(model.n_factors_)
+print(model.components_)
+print(model.history_[["component", "eigenvalue", "lambda_plus", "pr_over_p", "detect"]])
+```
+
+Replace `X` with a finite NumPy array or pandas DataFrame of returns. Rows are observations and columns are assets. Remove constant columns for correlations.
+
+- `tau=0.30` sets the minimum normalized participation ratio.
+- `k_max=None` allows up to one rank per asset. Use `k_max=15` for the dimension experiment.
+- `standardize=True` uses correlations. Set it to `False` for centered covariance.
+
+A failed spectral test stops the search. A failed participation test skips only that rank. Accepted ranks in `components_` start at 1. To select their eigenvectors, use `model.eigenvectors_[:, model.components_ - 1]`.
+
+## Run the paper's experiments
+
+The scripts and benchmark tables live in the repository. Clone it once and run the commands below from its root using Python 3.12 and Bash.
+
+```bash
+git clone https://github.com/agarciam/IGF-estimator.git
+cd IGF-estimator
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m pip install -e .
+python -m unittest discover -s tests
 ```
 
 ## Quick test without market data
