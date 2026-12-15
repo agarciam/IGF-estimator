@@ -26,9 +26,24 @@ def set_publication_style() -> None:
 def savefig_dual(fig: plt.Figure, out_path_no_ext: str | Path) -> None:
     out = Path(out_path_no_ext)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out.with_suffix(".png"), bbox_inches="tight")
-    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
+    with plt.rc_context({"figure.constrained_layout.use": fig.get_constrained_layout()}):
+        fig.savefig(out.with_suffix(".png"), bbox_inches="tight")
+        fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight")
     plt.close(fig)
+
+
+def igf_volatility(counts):
+    """Mean squared daily S&P 500 log return at each window endpoint."""
+    source = Path(__file__).resolve().parent / "data" / "sp500_index.csv"
+    returns = pd.read_csv(source, parse_dates=["Date"]).set_index("Date")["LogReturn"].sort_index()
+    dates = pd.DatetimeIndex(pd.to_datetime(counts["date_end"])).normalize()
+    if not returns.index.is_unique or not dates.is_unique or counts["n"].nunique() != 1:
+        raise ValueError("Expected unique dates and a common IGF window length.")
+    n = int(counts["n"].iloc[0])
+    m2 = returns.pow(2).rolling(n, min_periods=n).mean().reindex(dates).to_numpy()
+    if not np.isfinite(m2).all():
+        raise ValueError("Missing daily returns. Check data/sp500_index.csv.")
+    return m2
 
 
 def plot_counts(
@@ -46,6 +61,7 @@ def plot_counts(
     x = np.arange(len(counts))
 
     fig, ax = plt.subplots(figsize=(7.2, 4.2))
+    m2 = igf_volatility(counts) if x_axis == "date" else None
     for col, lab, marker in [
         ("onatski_1pct", "Onatski 1%", "o"),
         ("tw_1pct", "Tracy-Widom 1%", "^"),
@@ -54,6 +70,14 @@ def plot_counts(
     ]:
         if col in counts and not counts[col].isna().all():
             ax.plot(x, counts[col], marker=marker, linestyle="None", markersize=4, label=lab)
+
+            if m2 is not None:
+                k = counts[col].to_numpy(dtype=float)
+                mask = np.isfinite(k)
+                a, b = k[mask], m2[mask]
+                rho = np.corrcoef(a, b)[0, 1] if len(a) > 1 and np.ptp(a) and np.ptp(b) else np.nan
+                value = f"{rho:.4f}" if np.isfinite(rho) else "N/A"
+                print(f"[{lab}] Corr(K, mean squared log return) = {value} (N={len(a)})")
 
     if true_r is not None:
         ax.axhline(true_r, linestyle="--", color="black", linewidth=1.0, label=f"True r={true_r}")
@@ -69,35 +93,64 @@ def plot_counts(
         ax.set_xlabel("date")
 
     ax.set_ylabel("Number of factors")
-    ax.legend(loc="best", frameon=True, fontsize=8, ncols=2)
+    if x_axis == "date":
+        right = ax.twinx()
+        right.grid(False)
+        color = "#514279"
+        right.plot(x, 1e4 * m2, color=color, lw=1.35)
+        right.set_ylabel(r"S&P 500 mean squared log return ($10^{-4}$)", color=color)
+        right.tick_params(axis="y", colors=color)
+        ax.set_zorder(right.get_zorder() + 1)
+        ax.patch.set_visible(False)
+        ax.legend(loc="upper right", frameon=True, fontsize=8, ncols=2)
+    else:
+        ax.legend(loc="best", frameon=True, fontsize=8, ncols=2)
     savefig_dual(fig, out_path_no_ext)
 
 
-def plot_pr_sensitivity_mean(global_summary: pd.DataFrame, out_path_no_ext: str | Path, true_r: Optional[int] = None) -> None:
+# Column, legend, line style, sensitivity marker and color.
+IGF_ABLATIONS = (
+    ("mp_iterative_no_pr", r"IGF ($\tau=0$)", "--", "+", "C4"),
+    ("mp_fixed_pr", r"IGF ($k=1$)", "--", "o", "C5"),
+    ("mp_fixed_no_pr", r"IGF ($k=1,\tau=0$)", "-.", "x", "C6"),
+)
+
+
+def _factor_count_axes():
     set_publication_style()
+    fig, ax = plt.subplots(figsize=(7.2, 4.8), layout="none")
+    fig.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.98)
+    ax.set_ylabel("Number of factors")
+    return fig, ax
+
+
+def plot_pr_sensitivity_mean(
+    global_summary: pd.DataFrame,
+    out_path_no_ext: str | Path,
+    true_r: Optional[int] = None,
+) -> None:
+    """Show IGF mean, median and mean ± SD alongside three ablation means."""
     g = global_summary.sort_values("pr_fraction_min")
     x = g["pr_fraction_min"].to_numpy(dtype=float)
     mean = g["mean"].to_numpy(dtype=float)
     median = g["median"].to_numpy(dtype=float)
     std = g["std"].to_numpy(dtype=float)
 
-    fig, ax = plt.subplots(figsize=(6.8, 4.2))
-    ax.plot(x, mean, marker="o", linewidth=1.8, label="IGF mean")
-    ax.plot(x, median, marker="s", linewidth=1.3, label="IGF median")
-    ax.fill_between(x, mean - std, mean + std, alpha=0.18)
-    if "mp_iterative_no_pr" in g and "mp_fixed_pr" in g:
-        ax.plot(x, g["mp_iterative_no_pr"], "--", color="C4", label="Iterative MP without PR (mean)")
-        ax.plot(x, g["mp_fixed_pr"], ":", color="C5", linewidth=2,
-                marker="o", markersize=10, markerfacecolor="none", label="Fixed MP with PR (mean)")
+    fig, ax = _factor_count_axes()
+    ax.plot(x, mean, color="C0", marker="o", lw=1.8, ms=5, label="IGF (mean)")
+    ax.plot(x, median, color="C1", marker="s", lw=1.3, ms=5, label="IGF (median)")
+    ax.fill_between(x, mean - std, mean + std, color="C0", alpha=0.18)
+
+    for method, label, style, marker, color in IGF_ABLATIONS:
+        ax.plot(x, g[method], ls=style, marker=marker, color=color, lw=1.6,
+                ms=6, markerfacecolor="none", label=label)
 
     if true_r is not None:
-        ax.axhline(true_r, linestyle="dashed", color="black", linewidth=1.2, label=f"True r={true_r}")
-
+        ax.axhline(true_r, ls="--", color="black", lw=1.4, label=f"True r={true_r}")
     ax.set_xlabel(r"$\tau$")
-    ax.set_ylabel("Number of factors")
     if len(x) < 2 or np.diff(x).min() > 0.07 * np.ptp(x):
         ax.set_xticks(x)
-    ax.legend(loc="best", frameon=True, fontsize=8, ncols=2)
+    ax.legend(loc="lower left", frameon=True, framealpha=0.85, fontsize=8, ncols=1)
     savefig_dual(fig, out_path_no_ext)
 
 
@@ -115,7 +168,7 @@ def plot_participation_ratio_dimension_scaling(
 
     The table must contain one row per p and per group named ``eig_1``,
     ``eig_2``, ... .  Bands are mean ± one standard deviation across Monte
-    Carlo replications (Brown) or rolling windows (empirical).
+    Carlo replications of the Brown–Harding model.
     """
     required_group = {"p", "group", "mean", "sd_lo", "sd_hi"}
     missing_group = required_group.difference(group_summary.columns)
@@ -330,8 +383,7 @@ def plot_window_pr_first_components(
 ) -> None:
     """Plot rolling-window PR/p for the first eigenvectors.
 
-    Brown uses synthetic dates, so it is plotted against the window number.
-    Empirical data keep the calendar-date labels.
+    The Brown–Harding profile uses window numbers and descending eigenvalue ranks.
     """
     if summary.empty:
         return
@@ -355,7 +407,7 @@ def plot_window_pr_first_components(
 
     ax.axhline(1.0 / 3.0, linestyle="--", linewidth=1.0, color="black", alpha=0.8, label=r"$1/3$")
     if pr_threshold is not None:
-        ax.axhline(float(pr_threshold), linestyle="--", linewidth=0.9, alpha=0.7, label=r"$\tau$")
+        ax.axhline(float(pr_threshold), linestyle="--", linewidth=0.9, alpha=0.7, label=rf"$\tau={pr_threshold:.2f}$")
 
     tick_step = max(1, len(x) // 8)
     ax.set_xticks(x[::tick_step])
@@ -372,63 +424,31 @@ def plot_window_pr_first_components(
     savefig_dual(fig, out_path_no_ext)
 
 
-def mean_band(ax, data, field, label, style="-"):
-    data = data.sort_values("p")
-    x = data.p.to_numpy()
-    line, = ax.plot(x, data[field], style, label=label, marker="." if len(x) == 1 else None)
-    ax.fill_between(x, data.ci95_lo.to_numpy(), data.ci95_hi.to_numpy(),
-                    color=line.get_color(), alpha=0.13)
+def plot_dimension_counts(counts, out, target, pc):
+    """Mean factor counts and pointwise Monte Carlo confidence intervals."""
+    fig, ax = _factor_count_axes()
+    methods = (
+        ("mp_edge", "MP upper edge", "-", None, "C0"),
+        ("tw_1pct", "Tracy-Widom 1%", "-", None, "C1"),
+        ("onatski_1pct", "Onatski 1%", "-", None, "C2"),
+        ("global_auto", "IGF", "-", None, "C3"),
+        *IGF_ABLATIONS,
+    )
+    for method, label, style, _, color in methods:
+        data = counts[counts.method == method].sort_values("p")
+        x = data.p.to_numpy()
+        ax.plot(x, data["mean"], ls=style, color=color, lw=1.6, label=label,
+                marker="." if len(x) == 1 else None)
+        ax.fill_between(x, data.ci95_lo.to_numpy(), data.ci95_hi.to_numpy(),
+                        color=color, alpha=0.12)
 
-
-def plot_ablation(pack, out, target, pc):
-    set_publication_style()
-    fig_a, top = plt.subplots(figsize=(6.8, 4.8))
-    fig_b, bottom = plt.subplots(figsize=(6.8, 4.8))
-    counts = pack["dimension_factor_count_summary_long"]
-    labels = {"mp_edge": "MP upper edge", "tw_1pct": "Tracy–Widom 1%",
-              "onatski_1pct": "Onatski 1%", "global_auto": "IGF",
-              "mp_iterative_no_pr": "Iterative MP without PR", "mp_fixed_pr": "Fixed MP with PR"}
-    for method, label in labels.items():
-        style = {"mp_iterative_no_pr": "--", "mp_fixed_pr": ":"}.get(method, "-")
-        mean_band(top, counts[counts.method == method], "mean", label, style)
-    top.axhline(target, color="black", ls="--", label=f"K = {target}")
-    top.set_ylabel("Number of factors")
-    paired = pack["paired_ablations"]
-    for method, label in [("mp_iterative_no_pr", "Enable PR at iterative edge"),
-                          ("mp_fixed_pr", "Update edge with PR enabled")]:
-        mean_band(bottom, paired[paired.comparator == method], "mean_error_reduction", label)
-    bottom.axhline(0, color="black", lw=1)
-    bottom.set_ylabel("Mean absolute error reduction")
-    for ax in (top, bottom):
-        ax.set_xlabel("$p$")
-        ax.axvline(pc, color="gray", ls=":", label=r"$p_c$")
-        ax.legend(fontsize=8, ncols=2)
-    savefig_dual(fig_a, f"{out}_a")
-    savefig_dual(fig_b, f"{out}_b")
-
-
-def plot_calibration(summary, out, target, reference_p, tau):
-    set_publication_style()
-    p = min(sorted(summary.p.unique()), key=lambda x: abs(x - reference_p))
-    data = summary[summary.p == p].sort_values("tau")
-    fig_a, left = plt.subplots(figsize=(6.8, 4.2))
-    fig_b, right = plt.subplots(figsize=(6.8, 4.2))
-    x = data.tau.to_numpy()
-    left.plot(x, data.mae, marker="o")
-    left.fill_between(x, data.ci95_lo.to_numpy(), data.ci95_hi.to_numpy(), alpha=0.16)
-    left.set_ylabel("Mean absolute count error")
-    for key, label in [("leading", "1"), ("weak_ranks", f"2–{target}"), ("later_ranks", f">{target}")]:
-        total = int(data[key + "_candidates"].iloc[0])
-        right.plot(x, data[key + "_retention"], marker=".", label=f"Rank {label} (N={total})")
-    right.set(ylabel="Fraction retained given spectral selection", ylim=(-0.04, 1.06))
-    right.legend(fontsize=8)
-    for ax in (left, right):
-        ax.axvline(tau, color="gray", ls=":")
-        ax.set_xlabel(r"$\tau$")
-        ax.set_xticks(x)
-        ax.set_title(f"Brown–Harding, p = {p}, R = {int(data.replications.iloc[0])}")
-    savefig_dual(fig_a, f"{out}_a")
-    savefig_dual(fig_b, f"{out}_b")
+    ax.axhline(target, color="black", ls="--", lw=1.4, label=f"True r={target}")
+    ax.axvline(pc, color="gray", ls="--", lw=1.2, alpha=0.7, label=r"$p_c$")
+    ax.set_xlabel(r"$p$")
+    if counts.p.nunique() > 1:
+        ax.set_xlim(counts.p.min(), counts.p.max())
+    ax.legend(loc="upper left", frameon=True, framealpha=0.85, fontsize=8, ncols=1)
+    savefig_dual(fig, out)
 
 
 def dimension_figures(pack, fig, meta):
@@ -440,9 +460,8 @@ def dimension_figures(pack, fig, meta):
                                        pc=spectral.harding_pc_fixed_n.iloc[0], true_k=k, semilog=log)
     plot_participation_ratio_dimension_scaling(pack["dimension_pr_group_summary"],
         pack["dimension_pr_bulk_quantiles"], fig / "brown_fig_dimension_pr_scaling", k, n_components=5)
-    plot_ablation(pack, fig / "brown_fig_dimension_factor_count_scaling", k, pc)
-    plot_calibration(pack["tau_summary"], fig / "brown_fig_dimension_tau_calibration", k,
-                     meta["calibration_p"], meta["window"]["pr_fraction_min"])
+    plot_dimension_counts(pack["dimension_factor_count_summary_long"],
+                          fig / "brown_fig_dimension_factor_count_scaling_a", k, pc)
 
 
 def window_figures(pack, fig, meta):
@@ -455,3 +474,29 @@ def window_figures(pack, fig, meta):
         plot_window_pr_first_components(pack["window_pr_profile_summary"],
             fig / "brown_fig_window_pr_first_components", pr_threshold=meta["window"]["pr_fraction_min"],
             n_components=5, x_axis=axis)
+
+
+def plot_window_pr_comparison(profiles, fig_dir, pr_threshold=0.30):
+    """Mean PR/p and one sample SD across windows at each ascending rank."""
+    set_publication_style()
+    fig, ax = plt.subplots(figsize=(7.2, 4.8))
+    for mode, label, color in (("brown", "Brown–Harding", "C0"),
+                               ("empirical", "Empirical", "C1")):
+        profile = profiles[mode].sort_values("rank")
+        x = profile["rank"].to_numpy()
+        mean = profile["mean_pr_over_p"].to_numpy(dtype=float)
+        if "std_pr_over_p" in profile:
+            sd = profile["std_pr_over_p"].to_numpy(dtype=float)
+            ax.fill_between(x, mean - sd, mean + sd, color=color, alpha=0.18, lw=0)
+        ax.plot(x, mean, color=color, lw=1.5, label=label)
+        ax.plot(x[-1], mean[-1], "o", color=color, ms=4)
+    ax.axhline(1 / 3, color="black", ls="--", lw=1.1, label=r"$1/3$")
+    ax.axhline(pr_threshold, color="C0", ls="--", lw=0.9, alpha=0.7,
+               label=rf"$\tau={pr_threshold:.2f}$")
+    ax.set_yscale("log")
+    ax.set_xlabel("Eigenvalue rank")
+    ax.set_ylabel(r"$\mathrm{PR}/p$")
+    p = max(len(profile) for profile in profiles.values())
+    ax.set_ylim(1 / p, 1)
+    ax.legend(loc="upper left", fontsize=9)
+    savefig_dual(fig, Path(fig_dir) / "brown_vs_empirical_fig_window_pr_by_rank")

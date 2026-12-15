@@ -6,7 +6,8 @@ import pandas as pd
 from model import (BrownConfig, WindowConfig, make_brown_returns, eigendecomp_desc,
                    participation_ratio_over_p_all, detect)
 
-COUNT_METHODS = ("mp_edge", "tw_1pct", "onatski_1pct", "global_auto", "mp_iterative_no_pr", "mp_fixed_pr")
+COUNT_METHODS = ("mp_edge", "tw_1pct", "onatski_1pct", "global_auto", "mp_iterative_no_pr", "mp_fixed_pr",
+                 "mp_fixed_no_pr", "mp_edge_pr", "pr_only")
 
 def summarize_values(values: Sequence[float]) -> Dict[str, float]:
     arr = np.asarray(values, dtype=float)
@@ -139,23 +140,6 @@ def _brown_fixed_q_config(brown_cfg, q, p, rep):
                    seed=make_replication_seed(brown_cfg.seed, p, rep, offset=2_000_000))
 
 
-def paired_ablation_summary(replications, target):
-    """Within-replication effects on absolute error relative to the global-count target."""
-    rows = []
-    for p, g in replications.groupby("p"):
-        err_full = (g.global_auto - target).abs()
-        for method in ("mp_iterative_no_pr", "mp_fixed_pr"):
-            gain = (g[method] - target).abs() - err_full
-            stats = summarize_values(gain)
-            rows.append({"p": p, "target": target, "comparator": method, "replications": len(g),
-                         "mean_error_reduction": stats["mean"],
-                         "ci95_lo": stats["ci95_lo"] if len(g) > 1 else np.nan,
-                         "ci95_hi": stats["ci95_hi"] if len(g) > 1 else np.nan,
-                         "improved": (gain > 0).mean(), "worsened": (gain < 0).mean(),
-                         "tied": (gain == 0).mean()})
-    return pd.DataFrame(rows)
-
-
 def run_brown_dimension_scaling(
     brown_cfg: BrownConfig,
     cfg: WindowConfig,
@@ -165,15 +149,13 @@ def run_brown_dimension_scaling(
     mc_reps: int = 100,
     n_fixed_spectral: int = 400,
     n_eigs_to_save: int = 10,
-    tau_grid: Sequence[float] = (0.25, 0.30, 0.35),
 ) -> Dict[str, pd.DataFrame]:
     """Brown dimension-scaling experiment with separated sampling regimes.
 
-    Spectral scaling uses fixed ``n_fixed_spectral``.  PR/IPR scaling and
+    Spectral scaling uses fixed ``n_fixed_spectral``.  PR/p scaling and
     factor-count scaling use fixed q=p/n through ``n=round(p/cfg.q)``.  The PR
-    tables store the first ``n_eigs_to_save`` eigenvectors individually.
+    tables summarize PR/p separately for the first ``n_eigs_to_save`` ranks.
     """
-    calibration_rows = []
     rank = brown_cfg.K
     spectral_rows: List[Dict[str, float]] = []
     count_rows: List[Dict[str, float]] = []
@@ -207,7 +189,14 @@ def run_brown_dimension_scaling(
             spectral_cfg = replace(brown_cfg, p=p, n=n_fixed_spectral,
                                    seed=make_replication_seed(brown_cfg.seed, p, rep))
             R_spectral = make_brown_returns(spectral_cfg)
-            eigvals_spectral, _ = brown_cov_eigendecomp_from_returns(R_spectral, demean=False)
+            # Only eigenvalues are used. The smaller Gram matrix has the
+            # same nonzero spectrum, with the same normalization by n.
+            X = R_spectral.to_numpy(dtype=float)
+            n = X.shape[0]
+            gram = X.T @ X if p <= n else X @ X.T
+            eigvals_spectral = np.linalg.eigvalsh(gram / n)[::-1]
+            if n < min(p, n_eigs_to_save):
+                eigvals_spectral = np.pad(eigvals_spectral, (0, min(p, n_eigs_to_save) - n))
             eig_store.append(eigvals_spectral[:n_eigs_to_save])
 
             # Figures brown_fig_dimension_pr_scaling and factor-count scaling: fixed q.
@@ -222,17 +211,10 @@ def run_brown_dimension_scaling(
             if p > rank:
                 pr_bulk_all.extend(pr[rank:].tolist())
 
-            one, history, _ = detect(R_q, cfg, onatski_table, tw_table, ablations=True)
-            candidates = history.loc[history.spectral_detect]
-            for tau in tau_grid:
-                kept = candidates.loc[candidates.pr_over_p >= tau]
-                row = {"p": p, "rep": rep, "tau": tau, "count": len(kept),
-                       "abs_error": abs(len(kept) - rank)}
-                for label, lo, hi in (("leading", 1, 1), ("weak_ranks", 2, rank),
-                                      ("later_ranks", rank + 1, cfg.k_max)):
-                    row[label + "_candidates"] = int(candidates.component.between(lo, hi).sum())
-                    row[label + "_retained"] = int(kept.component.between(lo, hi).sum())
-                calibration_rows.append(row)
+            # Complete simulated observations allow the dense NumPy path
+            # in prepare_window_matrix. Keep the uncentered PR matrix separate.
+            observations = R_q.to_numpy(dtype=float)
+            one, _, _ = detect(observations, cfg, onatski_table, tw_table, ablations=True)
             one["rep"] = int(rep)
             count_rows.append(one)
 
@@ -343,8 +325,6 @@ def run_brown_dimension_scaling(
         COUNT_METHODS,
     )
     return {
-        "tau_replications": pd.DataFrame(calibration_rows),
-        "paired_ablations": paired_ablation_summary(pd.DataFrame(count_rows), rank),
         "dimension_spectral_scaling": pd.DataFrame(spectral_rows),
         "dimension_factor_count_replications": pd.DataFrame(count_rows),
         "dimension_factor_count_summary_long": count_summary,

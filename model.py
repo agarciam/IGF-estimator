@@ -1,12 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Minimal reproducible utilities for the Brown/empirical RMT factor-count experiment.
-
-The analysis combines
-column standardization, rolling windows, MP upper-edge count, Tracy-Widom count,
-Onatski gap-ratio count, and the Global-auto sequential count.
-"""
+"""Iterative global factor detection, benchmark estimators and sample preparation."""
 
 from __future__ import annotations
 
@@ -15,7 +7,7 @@ import json
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
 from functools import lru_cache
 
 
@@ -85,7 +77,7 @@ def critical_value_path(data_dir, name):
 
 
 def load_critical_tables(data_dir: str | Path) -> Tuple[Optional[pd.DataFrame], Optional[np.ndarray]]:
-    """Load data/tabla_onatski.csv and data/tabla_tracy_widom.csv."""
+    """Prefer local critical tables in data_dir, falling back to critical_values/."""
     data_dir = Path(data_dir)
     onatski_path = critical_value_path(data_dir, "tabla_onatski.csv")
     tw_path = critical_value_path(data_dir, "tabla_tracy_widom.csv")
@@ -235,10 +227,8 @@ def prepare_window_matrix(
 ) -> Tuple[pd.DataFrame | np.ndarray, np.ndarray]:
     """Return the processed data and the matrix used by the detectors.
 
-    This helper preserves the original behavior when ``standardize=True``:
-    first call ``preproceso`` and then use ``DataFrame.corr()``.  Setting
-    ``standardize=False`` is optional and produces the centered covariance
-    matrix, but the default remains the correlation-based original pipeline.
+    Rows are observations. Standardized samples use a correlation matrix.
+    Otherwise the matrix is the centered cross-product divided by n.
     """
     if standardize:
         W = preproceso(data_window, eps=eps)
@@ -350,6 +340,11 @@ def test_onatski(onatski_table: Optional[pd.DataFrame], statistics_by_k0: Sequen
 
 
 def _sequential_from_spectrum(eigvals, eigvecs, gamma, k_max, stop_tol, pr_fraction_min):
+    """Refit the MP scale on each descending spectral tail, keeping p/n fixed.
+
+    The first failed edge test ends the scan. A failed PR test skips only
+    the current rank. History includes the stopping rank when one exists.
+    """
     p = len(eigvals)
     history = []
     r_hat = 0
@@ -430,7 +425,17 @@ def onatski_statistics(data_window: pd.DataFrame, max_rank: int):
 
 
 def detect(returns, cfg, onatski_table, tw_table, *, ablations=False):
-    """Evaluate every criterion on the same realization. Stop at the first spectral failure."""
+    """Estimate factor counts for one n-by-p sample of returns.
+
+    Pass a DataFrame or array and the two tables from load_critical_tables.
+    The sample determines p/n. cfg.k_max caps the sequential search.
+
+    Return (counts, history, vectors). counts["global_auto"] is the IGF
+    estimate. Each history row records a tested rank and its two decisions.
+    Columns of vectors follow descending eigenvalues. With ablations=True,
+    counts includes alternative rules and history.attrs["pr_over_p_all"]
+    contains the normalized participation ratios of the entire basis.
+    """
     data, matrix = prepare_window_matrix(returns, standardize=cfg.standardize)
     n, p = data.shape
     q = p / n
@@ -448,8 +453,17 @@ def detect(returns, cfg, onatski_table, tw_table, *, ablations=False):
     if ablations:
         edge = history.lambda_plus.iat[0] * (1 + cfg.stop_tol)
         fixed_k = int(np.sum(values[:cfg.k_max] > edge))
-        fixed_pr = np.array([participation_ratio(v) / p for v in vectors[:, :fixed_k].T])
-        history.attrs["fixed_pr_over_p"] = fixed_pr
-        counts["mp_fixed_pr"] = int((fixed_pr >= cfg.pr_fraction_min).sum())
+        pr = participation_ratio_over_p_all(vectors)
+        history.attrs["pr_over_p_all"] = pr
+        counts["mp_fixed_no_pr"] = fixed_k
+        counts.update(pr_counts(pr, fixed_k, counts["mp_edge"], cfg.pr_fraction_min))
         counts["mp_iterative_no_pr"] = int(history.spectral_detect.sum())
     return counts, history, vectors
+
+
+def pr_counts(pr, fixed_k, edge_k, tau):
+    """PR/p is ordered by descending eigenvalue. PR alone scans the full basis."""
+    passed = pr >= tau
+    return {"mp_fixed_pr": int(passed[:fixed_k].sum()),
+            "mp_edge_pr": int(passed[:edge_k].sum()),
+            "pr_only": int(passed.sum())}
