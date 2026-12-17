@@ -85,3 +85,13 @@ python replot.py --output-dir outputs_manuscrito
 ```
 
 Redrawn plots are saved in `outputs_manuscrito/figures_replot/`.
+
+## Author and citation
+
+[Andrés García-Medina](https://github.com/agarciam) · Software author · Tijuana Institute of Technology, Tecnológico Nacional de México
+
+If you use this software, please cite [IGF-estimator](CITATION.cff) and report the version or commit used in your analysis. For the method, please also cite the [preprint](https://arxiv.org/abs/2607.06908) by Andrés García-Medina and Juan E. Trinidad-Segovia, *Iterative detection of global factors near the BBP phase transition*.
+
+## License
+
+The original software and documentation are distributed under the [MIT License](LICENSE). This license excludes the article and third-party market data.

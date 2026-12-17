@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "Please cite this software if you use it. For the method, please also cite the paper listed in the README."
+type: software
+title: "IGF-estimator: Iterative Global Factor Detection"
+version: "1.0.0"
+authors:
+  - family-names: "García-Medina"
+    given-names: "Andrés"
+    affiliation: "Tijuana Institute of Technology, Tecnológico Nacional de México"
+repository-code: "https://github.com/agarciam/IGF-estimator"
+url: "https://github.com/agarciam/IGF-estimator"
+license: MIT
